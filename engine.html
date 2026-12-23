@@ -2,7 +2,39 @@
 <html lang="th">
 <head>
   <meta charset="utf-8" />
-  <title>MangaLens Local Engine V4.0.2</title>
+  <title>MangaLens Local Engine V4.1</title>
+  <script>
+    // Patch WebAssembly.Memory ceiling BEFORE loading any WASM library (Fixes iPad Safari 4GiB RangeError)
+    (function () {
+      if (typeof WebAssembly === 'undefined' || !WebAssembly.Memory) return;
+      var NativeMemory = WebAssembly.Memory;
+      var ceilingLadder = Array.of(32768, 24576, 16384, 12288, 8192, 6144, 4096);
+      var SafeMemory = function (desc) {
+        if (desc && typeof desc.maximum === 'number' && desc.maximum > 8192) {
+          try {
+            return new NativeMemory(desc);
+          } catch (_) {
+            for (var i = 0; i < ceilingLadder.length; i++) {
+              var cap = ceilingLadder.at(i);
+              if (cap >= desc.maximum || cap < (desc.initial || 1)) continue;
+              try {
+                return new NativeMemory({
+                  initial: desc.initial,
+                  maximum: cap,
+                  shared: Boolean(desc.shared)
+                });
+              } catch (_e) {}
+            }
+            return new NativeMemory({ initial: desc.initial || 256 });
+          }
+        }
+        return new NativeMemory(desc);
+      };
+      SafeMemory.prototype = NativeMemory.prototype;
+      Object.setPrototypeOf(SafeMemory, NativeMemory);
+      WebAssembly.Memory = SafeMemory;
+    })();
+  </script>
   <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
 </head>
 <body>
@@ -15,9 +47,10 @@
   }
 
   const CONFIG = {
-    TRANSFORMERS_CDN: 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1',
-    MODEL_EN_TH: 'Xenova/opus-mt-en-mul',
-    MODEL_JA_EN: 'Xenova/opus-mt-ja-en',
+    // Transformers.js v2.17.2 uses iOS-compatible single-threaded WASM (no 4GiB reservation crash)
+    TRANSFORMERS_CDN: 'https://cdn.jsdelivr.net/npm/@xenova/transformers@2.17.2',
+    MODEL_EN_TH: 'Xenova/opus-mt-en-mul', // ~112MB quantized int8
+    MODEL_JA_EN: 'Xenova/opus-mt-ja-en',  // ~108MB quantized int8
     TESS_FAST_PATH: 'https://tessdata.projectnaptha.com/4.0.0_fast',
     WORD_MIN_CONF: 60,
     BLOCK_MIN_CONF: 64,
@@ -45,6 +78,16 @@
     if (hint === 'eng') return false;
     if (hint === 'jpn') return true;
     return /[\u3040-\u30FF\u4E00-\u9FAF]/.test(text);
+  }
+
+  async function releaseOcrWorkerRam(source, origin) {
+    if (ocrWorker) {
+      try { await ocrWorker.terminate(); } catch (_) {}
+      ocrWorker = null;
+      currentOcrLang = '';
+      ocrPromise = null;
+      if (source) post(source, origin, { type: 'STATUS', engine: 'ocr', status: 'READY', detail: '' });
+    }
   }
 
   // =========================================================================
@@ -162,9 +205,9 @@
             }
           }
           if (right >= left) {
-            rowSpans.push([left / bw, (right + 1) / bw]);
+            rowSpans.push({ min: left / bw, max: (right + 1) / bw });
           } else {
-            rowSpans.push([0, 1]);
+            rowSpans.push({ min: 0, max: 1 });
           }
         }
 
@@ -180,7 +223,7 @@
 
     const floating = detectFloatingWhiteBgText(luma, gW, gH, invScale, width, height, candidates);
     for (let i = 0; i < floating.length; i++) {
-      candidates.push(floating[i]);
+      candidates.push(floating.at(i));
     }
 
     const filtered = [];
@@ -189,11 +232,11 @@
     });
 
     for (let i = 0; i < candidates.length; i++) {
-      const c = candidates[i];
+      const c = candidates.at(i);
       const cArea = Math.max(1, (c.x1 - c.x0) * (c.y1 - c.y0));
       let insideExisting = false;
       for (let j = 0; j < filtered.length; j++) {
-        const ex = filtered[j];
+        const ex = filtered.at(j);
         const ix0 = Math.max(c.x0, ex.x0);
         const iy0 = Math.max(c.y0, ex.y0);
         const ix1 = Math.min(c.x1, ex.x1);
@@ -449,7 +492,7 @@
 
     try {
       for (let i = 0; i < candidates.length; i++) {
-        const cand = candidates[i];
+        const cand = candidates.at(i);
         const cw = cand.x1 - cand.x0;
         const ch = cand.y1 - cand.y0;
         if (cw < 14 || ch < 12) continue;
@@ -468,9 +511,9 @@
           const spanLen = cand.rowSpans.length;
           for (let y = 0; y < ch; y++) {
             const sIdx = Math.min(spanLen - 1, Math.floor((y / ch) * spanLen));
-            const spanPair = cand.rowSpans[sIdx];
-            const minRx = Math.floor(spanPair[0] * cw) + 2;
-            const maxRx = Math.ceil(spanPair[1] * cw) - 2;
+            const spanObj = cand.rowSpans.at(sIdx);
+            const minRx = Math.floor(spanObj.min * cw) + 2;
+            const maxRx = Math.ceil(spanObj.max * cw) - 2;
             const rowOff = y * cw;
             for (let x = 0; x < cw; x++) {
               if (x < minRx || x > maxRx) {
@@ -494,17 +537,19 @@
 
         if (Array.isArray(data.words) && data.words.length > 0) {
           for (let wi = 0; wi < data.words.length; wi++) {
-            if (isValidWord(data.words[wi], srcLangHint)) words.push(data.words[wi]);
+            const wItem = data.words.at(wi);
+            if (isValidWord(wItem, srcLangHint)) words.push(wItem);
           }
         } else if (Array.isArray(data.blocks)) {
           for (let bi = 0; bi < data.blocks.length; bi++) {
-            const paras = data.blocks[bi].paragraphs || [];
+            const paras = data.blocks.at(bi).paragraphs || [];
             for (let pi = 0; pi < paras.length; pi++) {
-              const lines = paras[pi].lines || [];
+              const lines = paras.at(pi).lines || [];
               for (let li = 0; li < lines.length; li++) {
-                const lwords = lines[li].words || [];
+                const lwords = lines.at(li).words || [];
                 for (let wi = 0; wi < lwords.length; wi++) {
-                  if (isValidWord(lwords[wi], srcLangHint)) words.push(lwords[wi]);
+                  const wItem = lwords.at(wi);
+                  if (isValidWord(wItem, srcLangHint)) words.push(wItem);
                 }
               }
             }
@@ -518,7 +563,7 @@
         const wordBoxes = [];
 
         for (let wi = 0; wi < words.length; wi++) {
-          const w = words[wi];
+          const w = words.at(wi);
           const bx0 = Math.max(cand.x0, cand.x0 + w.bbox.x0 - border);
           const by0 = Math.max(cand.y0, cand.y0 + w.bbox.y0 - border);
           const bx1 = Math.min(cand.x1, cand.x0 + w.bbox.x1 - border);
@@ -569,7 +614,7 @@
   }
 
   // =========================================================================
-  // 3. ULTRA-LIGHT MARIAN-MT ENGINE (~112MB int8)
+  // 3. SAFARI-SAFE MARIAN-MT ENGINE (@xenova/transformers@2.17.2 + ~112MB int8)
   // =========================================================================
   async function loadTransformersLib() {
     if (tfMod) return tfMod;
@@ -594,7 +639,10 @@
     post(source, origin, { type: 'STATUS', engine: 'translation', status: 'LOADING', detail: 'init ' + shortName });
 
     pipePromise = (async function () {
-      const attemptLoad = async function () {
+      try {
+        // Free OCR worker WASM heap first so ONNX gets unfragmented iPad Safari RAM
+        await releaseOcrWorkerRam(source, origin);
+
         if (activePipe && typeof activePipe.dispose === 'function') {
           try { await activePipe.dispose(); } catch (_) {}
         }
@@ -606,8 +654,7 @@
         let maxPct = 0;
 
         const pipe = await transformers.pipeline('translation', modelId, {
-          dtype: 'q8',
-          device: 'wasm',
+          quantized: true,
           progress_callback: function (p) {
             if (!p || !p.file) return;
             const rec = fileMap.get(p.file) || { loaded: 0, total: 0 };
@@ -639,17 +686,7 @@
         activeModelId = modelId;
         post(source, origin, { type: 'STATUS', engine: 'translation', status: 'READY', detail: '' });
         return pipe;
-      };
-
-      try {
-        return await attemptLoad();
       } catch (err) {
-        if (String(err).toLowerCase().includes('memory') && ocrWorker) {
-          try { await ocrWorker.terminate(); } catch (_) {}
-          ocrWorker = null;
-          post(source, origin, { type: 'STATUS', engine: 'ocr', status: 'IDLE', detail: '' });
-          return await attemptLoad();
-        }
         pipePromise = null;
         post(source, origin, { type: 'STATUS', engine: 'translation', status: 'ERROR', detail: '' });
         throw err;
@@ -673,22 +710,31 @@
     textCache.set(key, val);
   }
 
+  function extractTranslatedText(out, fallback) {
+    const first = Array.isArray(out) ? out.at(0) : out;
+    const raw = (first && first.translation_text) ? first.translation_text : fallback;
+    return String(raw || fallback).replace(/^>>[a-z_]+<<\s*/i, '').trim() || fallback;
+  }
+
   async function translateBlocksCompact(blocks, source, origin, id) {
+    // Release Tesseract WASM worker before running ONNX inference to keep peak RAM minimal on 4GB iPad
+    await releaseOcrWorkerRam(source, origin);
+
     const jpBlocks = blocks.filter(function (b) { return b.isJp && !textCache.has('jp:' + b.text); });
 
     if (jpBlocks.length > 0) {
       const jaPipe = await ensureModelPipe(CONFIG.MODEL_JA_EN, source, origin);
       for (let i = 0; i < jpBlocks.length; i++) {
+        const jb = jpBlocks.at(i);
         post(source, origin, { type: 'STAGE', id: id, stage: 'TRANSLATION', detail: 'JA→EN ' + (i + 1) + '/' + jpBlocks.length });
-        const out = await jaPipe(jpBlocks[i].text, { num_beams: 1, do_sample: false, max_new_tokens: 96 });
-        const enText = (Array.isArray(out) ? (out[0] && out[0].translation_text) : (out && out.translation_text) || jpBlocks[i].text).trim();
-        jpBlocks[i]._enPivot = enText;
+        const out = await jaPipe(jb.text, { num_beams: 1, do_sample: false, max_new_tokens: 96 });
+        jb._enPivot = extractTranslatedText(out, jb.text);
       }
     }
 
     const thPipe = await ensureModelPipe(CONFIG.MODEL_EN_TH, source, origin);
     for (let i = 0; i < blocks.length; i++) {
-      const blk = blocks[i];
+      const blk = blocks.at(i);
       const cacheKey = blk.isJp ? ('jp:' + blk.text) : ('en:' + blk.text);
       if (textCache.has(cacheKey)) {
         blk.translated = textCache.get(cacheKey);
@@ -706,9 +752,7 @@
         max_new_tokens: maxTokens
       });
 
-      let tr = (Array.isArray(out) ? (out[0] && out[0].translation_text) : (out && out.translation_text) || blk.text).trim();
-      tr = tr.replace(/^>>[a-z_]+<<\s*/i, '').trim();
-      blk.translated = tr || blk.text;
+      blk.translated = extractTranslatedText(out, blk.text);
       setCache(cacheKey, blk.translated);
       delete blk._enPivot;
     }
@@ -738,6 +782,8 @@
       if (blocks.length > 0 && mode === 'FULL') {
         stage = 'TRANSLATION';
         await translateBlocksCompact(blocks, source, origin, id);
+      } else {
+        await releaseOcrWorkerRam(source, origin);
       }
 
       post(source, origin, { type: 'RESULT', id: id, blocks: blocks });
