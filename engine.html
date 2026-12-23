@@ -2,7 +2,7 @@
 <html lang="th">
 <head>
   <meta charset="utf-8" />
-  <title>MangaLens Local Engine V4.0.1</title>
+  <title>MangaLens Local Engine V4.0.2</title>
   <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
 </head>
 <body>
@@ -11,13 +11,13 @@
   'use strict';
 
   if (navigator.storage && typeof navigator.storage.persist === 'function') {
-    navigator.storage.persist().catch(() => {});
+    navigator.storage.persist().catch(function () {});
   }
 
   const CONFIG = {
     TRANSFORMERS_CDN: 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1',
-    MODEL_EN_TH: 'Xenova/opus-mt-en-mul', // ~112MB int8 (>>tha<< prefix)
-    MODEL_JA_EN: 'Xenova/opus-mt-ja-en',  // ~108MB int8 (pivot for Japanese)
+    MODEL_EN_TH: 'Xenova/opus-mt-en-mul',
+    MODEL_JA_EN: 'Xenova/opus-mt-ja-en',
     TESS_FAST_PATH: 'https://tessdata.projectnaptha.com/4.0.0_fast',
     WORD_MIN_CONF: 60,
     BLOCK_MIN_CONF: 64,
@@ -37,7 +37,8 @@
   const textCache = new Map();
 
   function post(target, origin, payload) {
-    target.postMessage(Object.assign({ __mangalens: true }, payload), origin === 'null' ? '*' : origin);
+    const safeOrigin = (!origin || origin === 'null') ? '*' : origin;
+    target.postMessage(Object.assign({ __mangalens: true }, payload), safeOrigin);
   }
 
   function isJapaneseText(text, hint) {
@@ -47,7 +48,7 @@
   }
 
   // =========================================================================
-  // 1. CLASSICAL CV SPEECH BUBBLE DETECTOR (Supports Horizontal & Vertical JP)
+  // 1. CLASSICAL CV SPEECH BUBBLE DETECTOR
   // =========================================================================
   function detectSpeechBubblesCV(ctx, width, height) {
     const maxGrid = 540;
@@ -128,7 +129,6 @@
         const bw = maxX - minX + 1;
         const bh = maxY - minY + 1;
 
-        // Supports narrow vertical Japanese bubbles as well as horizontal English bubbles
         if (bw < 13 || bh < 13 || compArea < 140) continue;
 
         let borderTouches = 0;
@@ -152,7 +152,8 @@
           compSet[(y - minY) * bw + (x - minX)] = 1;
         }
         for (let ry = 0; ry < bh; ry++) {
-          let left = bw, right = -1;
+          let left = bw;
+          let right = -1;
           const rOff = ry * bw;
           for (let rx = 0; rx < bw; rx++) {
             if (compSet[rOff + rx]) {
@@ -160,7 +161,11 @@
               if (rx > right) right = rx;
             }
           }
-          rowSpans.push(right >= left ? [left / bw, (right + 1) / bw] :);
+          if (right >= left) {
+            rowSpans.push([left / bw, (right + 1) / bw]);
+          } else {
+            rowSpans.push([0, 1]);
+          }
         }
 
         candidates.push({
@@ -168,20 +173,27 @@
           y0: Math.max(0, Math.floor(minY * invScale)),
           x1: Math.min(width, Math.ceil((maxX + 1) * invScale)),
           y1: Math.min(height, Math.ceil((maxY + 1) * invScale)),
-          rowSpans
+          rowSpans: rowSpans
         });
       }
     }
 
     const floating = detectFloatingWhiteBgText(luma, gW, gH, invScale, width, height, candidates);
-    for (const f of floating) candidates.push(f);
+    for (let i = 0; i < floating.length; i++) {
+      candidates.push(floating[i]);
+    }
 
     const filtered = [];
-    candidates.sort((a, b) => ((b.x1 - b.x0) * (b.y1 - b.y0)) - ((a.x1 - a.x0) * (a.y1 - a.y0)));
-    for (const c of candidates) {
+    candidates.sort(function (a, b) {
+      return ((b.x1 - b.x0) * (b.y1 - b.y0)) - ((a.x1 - a.x0) * (a.y1 - a.y0));
+    });
+
+    for (let i = 0; i < candidates.length; i++) {
+      const c = candidates[i];
       const cArea = Math.max(1, (c.x1 - c.x0) * (c.y1 - c.y0));
       let insideExisting = false;
-      for (const ex of filtered) {
+      for (let j = 0; j < filtered.length; j++) {
+        const ex = filtered[j];
         const ix0 = Math.max(c.x0, ex.x0);
         const iy0 = Math.max(c.y0, ex.y0);
         const ix1 = Math.min(c.x1, ex.x1);
@@ -197,7 +209,9 @@
       if (!insideExisting) filtered.push(c);
     }
 
-    filtered.sort((a, b) => (Math.abs(a.y0 - b.y0) > 24 ? a.y0 - b.y0 : a.x0 - b.x0));
+    filtered.sort(function (a, b) {
+      return Math.abs(a.y0 - b.y0) > 24 ? (a.y0 - b.y0) : (a.x0 - b.x0);
+    });
     return filtered;
   }
 
@@ -337,10 +351,10 @@
           rowSpans: null
         };
 
-        const overlaps = existing.some((e) =>
-          Math.min(box.x1, e.x1) > Math.max(box.x0, e.x0) &&
-          Math.min(box.y1, e.y1) > Math.max(box.y0, e.y0)
-        );
+        const overlaps = existing.some(function (e) {
+          return Math.min(box.x1, e.x1) > Math.max(box.x0, e.x0) &&
+                 Math.min(box.y1, e.y1) > Math.max(box.y0, e.y0);
+        });
         if (!overlaps) results.push(box);
       }
     }
@@ -349,7 +363,7 @@
   }
 
   // =========================================================================
-  // 2. PER-BUBBLE CLEAN CROP OCR (PSM 6 / PSM 5 for Vertical Japanese)
+  // 2. PER-BUBBLE CLEAN CROP OCR
   // =========================================================================
   function isValidWord(w, srcLangHint) {
     const text = (w.text || '').trim();
@@ -382,21 +396,21 @@
     if (ocrWorker && currentOcrLang === targetLang) return ocrWorker;
 
     if (ocrPromise) {
-      await ocrPromise.catch(() => {});
+      await ocrPromise.catch(function () {});
       if (ocrWorker && currentOcrLang === targetLang) return ocrWorker;
     }
 
-    post(source, origin, { type: 'STATUS', engine: 'ocr', status: 'LOADING', detail: `init ${targetLang}` });
-    ocrPromise = (async () => {
+    post(source, origin, { type: 'STATUS', engine: 'ocr', status: 'LOADING', detail: 'init ' + targetLang });
+    ocrPromise = (async function () {
       try {
         if (ocrWorker) {
           try { await ocrWorker.terminate(); } catch (_) {}
           ocrWorker = null;
         }
-        const logger = (m) => {
+        const logger = function (m) {
           if (m && m.status) {
-            const pct = typeof m.progress === 'number' ? ` ${Math.round(m.progress * 100)}%` : '';
-            post(source, origin, { type: 'STATUS', engine: 'ocr', status: 'LOADING', detail: `${m.status}${pct}` });
+            const pct = typeof m.progress === 'number' ? (' ' + Math.round(m.progress * 100) + '%') : '';
+            post(source, origin, { type: 'STATUS', engine: 'ocr', status: 'LOADING', detail: m.status + pct });
           }
         };
 
@@ -404,10 +418,10 @@
         try {
           worker = await window.Tesseract.createWorker(targetLang, 1, {
             langPath: CONFIG.TESS_FAST_PATH,
-            logger
+            logger: logger
           });
         } catch (_) {
-          worker = await window.Tesseract.createWorker(targetLang, 1, { logger });
+          worker = await window.Tesseract.createWorker(targetLang, 1, { logger: logger });
         }
 
         await worker.setParameters({ tessedit_pageseg_mode: '6' });
@@ -440,7 +454,7 @@
         const ch = cand.y1 - cand.y0;
         if (cw < 14 || ch < 12) continue;
 
-        post(source, origin, { type: 'STAGE', id, stage: 'OCR', detail: `อ่านบอลลูน ${i + 1}/${candidates.length}` });
+        post(source, origin, { type: 'STAGE', id: id, stage: 'OCR', detail: 'อ่านบอลลูน ' + (i + 1) + '/' + candidates.length });
 
         cropCanvas.width = cw + border * 2;
         cropCanvas.height = ch + border * 2;
@@ -454,8 +468,9 @@
           const spanLen = cand.rowSpans.length;
           for (let y = 0; y < ch; y++) {
             const sIdx = Math.min(spanLen - 1, Math.floor((y / ch) * spanLen));
-            const minRx = Math.floor(cand.rowSpans[sIdx][0] * cw) + 2;
-            const maxRx = Math.ceil(cand.rowSpans[sIdx] * cw) - 2;
+            const spanPair = cand.rowSpans[sIdx];
+            const minRx = Math.floor(spanPair[0] * cw) + 2;
+            const maxRx = Math.ceil(spanPair[1] * cw) - 2;
             const rowOff = y * cw;
             for (let x = 0; x < cw; x++) {
               if (x < minRx || x > maxRx) {
@@ -474,19 +489,22 @@
         }
 
         const res = await worker.recognize(cropCanvas, {}, { blocks: true, text: true });
-        const data = res?.data || {};
+        const data = (res && res.data) || {};
         const words = [];
 
         if (Array.isArray(data.words) && data.words.length > 0) {
-          for (const w of data.words) {
-            if (isValidWord(w, srcLangHint)) words.push(w);
+          for (let wi = 0; wi < data.words.length; wi++) {
+            if (isValidWord(data.words[wi], srcLangHint)) words.push(data.words[wi]);
           }
         } else if (Array.isArray(data.blocks)) {
-          for (const b of data.blocks) {
-            for (const p of b.paragraphs || []) {
-              for (const l of p.lines || []) {
-                for (const w of l.words || []) {
-                  if (isValidWord(w, srcLangHint)) words.push(w);
+          for (let bi = 0; bi < data.blocks.length; bi++) {
+            const paras = data.blocks[bi].paragraphs || [];
+            for (let pi = 0; pi < paras.length; pi++) {
+              const lines = paras[pi].lines || [];
+              for (let li = 0; li < lines.length; li++) {
+                const lwords = lines[li].words || [];
+                for (let wi = 0; wi < lwords.length; wi++) {
+                  if (isValidWord(lwords[wi], srcLangHint)) words.push(lwords[wi]);
                 }
               }
             }
@@ -499,7 +517,8 @@
         let confSum = 0;
         const wordBoxes = [];
 
-        for (const w of words) {
+        for (let wi = 0; wi < words.length; wi++) {
+          const w = words[wi];
           const bx0 = Math.max(cand.x0, cand.x0 + w.bbox.x0 - border);
           const by0 = Math.max(cand.y0, cand.y0 + w.bbox.y0 - border);
           const bx1 = Math.min(cand.x1, cand.x0 + w.bbox.x1 - border);
@@ -515,8 +534,8 @@
 
         if (!wordBoxes.length) continue;
         const avgConf = confSum / words.length;
-        const isJp = words.some((w) => /[\u3040-\u30FF\u4E00-\u9FAF]/.test(w.text));
-        let rawText = words.map((w) => w.text.trim()).join(isJp ? '' : ' ')
+        const isJp = words.some(function (w) { return /[\u3040-\u30FF\u4E00-\u9FAF]/.test(w.text); });
+        let rawText = words.map(function (w) { return w.text.trim(); }).join(isJp ? '' : ' ')
           .replace(/[|_=\[\]{}<>\\~^¢]+/g, ' ')
           .replace(/\s+/g, ' ')
           .trim();
@@ -536,7 +555,7 @@
           bubY0: cand.y0,
           bubX1: cand.x1,
           bubY1: cand.y1,
-          wordBoxes,
+          wordBoxes: wordBoxes,
           text: rawText,
           isJp: isJapaneseText(rawText, srcLangHint)
         });
@@ -550,14 +569,14 @@
   }
 
   // =========================================================================
-  // 3. ULTRA-LIGHT MARIAN-MT ENGINE (~112MB int8 — EN->TH & JA->EN->TH)
+  // 3. ULTRA-LIGHT MARIAN-MT ENGINE (~112MB int8)
   // =========================================================================
   async function loadTransformersLib() {
     if (tfMod) return tfMod;
     tfMod = await import(CONFIG.TRANSFORMERS_CDN);
     tfMod.env.allowLocalModels = false;
     tfMod.env.useBrowserCache = true;
-    if (tfMod.env.backends?.onnx?.wasm) {
+    if (tfMod.env.backends && tfMod.env.backends.onnx && tfMod.env.backends.onnx.wasm) {
       tfMod.env.backends.onnx.wasm.numThreads = 1;
       tfMod.env.backends.onnx.wasm.proxy = false;
     }
@@ -567,15 +586,15 @@
   async function ensureModelPipe(modelId, source, origin) {
     if (activePipe && activeModelId === modelId) return activePipe;
     if (pipePromise) {
-      await pipePromise.catch(() => {});
+      await pipePromise.catch(function () {});
       if (activePipe && activeModelId === modelId) return activePipe;
     }
 
     const shortName = modelId.split('/').pop();
-    post(source, origin, { type: 'STATUS', engine: 'translation', status: 'LOADING', detail: `init ${shortName}` });
+    post(source, origin, { type: 'STATUS', engine: 'translation', status: 'LOADING', detail: 'init ' + shortName });
 
-    pipePromise = (async () => {
-      const attemptLoad = async () => {
+    pipePromise = (async function () {
+      const attemptLoad = async function () {
         if (activePipe && typeof activePipe.dispose === 'function') {
           try { await activePipe.dispose(); } catch (_) {}
         }
@@ -589,7 +608,7 @@
         const pipe = await transformers.pipeline('translation', modelId, {
           dtype: 'q8',
           device: 'wasm',
-          progress_callback: (p) => {
+          progress_callback: function (p) {
             if (!p || !p.file) return;
             const rec = fileMap.get(p.file) || { loaded: 0, total: 0 };
             if (typeof p.loaded === 'number') rec.loaded = Math.max(rec.loaded, p.loaded);
@@ -610,7 +629,7 @@
                 type: 'STATUS',
                 engine: 'translation',
                 status: 'LOADING',
-                detail: `DL ${mbLoaded}/${mbTotal}MB (${maxPct}%)`
+                detail: 'DL ' + mbLoaded + '/' + mbTotal + 'MB (' + maxPct + '%)'
               });
             }
           }
@@ -642,7 +661,7 @@
 
   function normalizeEnglishCase(text) {
     if (text === text.toUpperCase()) {
-      return text.toLowerCase().replace(/(^\s*[a-z]|[.!?]\s+[a-z]|\bi\b)/g, (c) => c.toUpperCase());
+      return text.toLowerCase().replace(/(^\s*[a-z]|[.!?]\s+[a-z]|\bi\b)/g, function (c) { return c.toUpperCase(); });
     }
     return text;
   }
@@ -655,14 +674,14 @@
   }
 
   async function translateBlocksCompact(blocks, source, origin, id) {
-    const jpBlocks = blocks.filter((b) => b.isJp && !textCache.has(`jp:${b.text}`));
+    const jpBlocks = blocks.filter(function (b) { return b.isJp && !textCache.has('jp:' + b.text); });
 
     if (jpBlocks.length > 0) {
       const jaPipe = await ensureModelPipe(CONFIG.MODEL_JA_EN, source, origin);
       for (let i = 0; i < jpBlocks.length; i++) {
-        post(source, origin, { type: 'STAGE', id, stage: 'TRANSLATION', detail: `JA→EN ${i + 1}/${jpBlocks.length}` });
+        post(source, origin, { type: 'STAGE', id: id, stage: 'TRANSLATION', detail: 'JA→EN ' + (i + 1) + '/' + jpBlocks.length });
         const out = await jaPipe(jpBlocks[i].text, { num_beams: 1, do_sample: false, max_new_tokens: 96 });
-        const enText = (Array.isArray(out) ? out[0]?.translation_text : out?.translation_text || jpBlocks[i].text).trim();
+        const enText = (Array.isArray(out) ? (out[0] && out[0].translation_text) : (out && out.translation_text) || jpBlocks[i].text).trim();
         jpBlocks[i]._enPivot = enText;
       }
     }
@@ -670,15 +689,15 @@
     const thPipe = await ensureModelPipe(CONFIG.MODEL_EN_TH, source, origin);
     for (let i = 0; i < blocks.length; i++) {
       const blk = blocks[i];
-      const cacheKey = blk.isJp ? `jp:${blk.text}` : `en:${blk.text}`;
+      const cacheKey = blk.isJp ? ('jp:' + blk.text) : ('en:' + blk.text);
       if (textCache.has(cacheKey)) {
         blk.translated = textCache.get(cacheKey);
         continue;
       }
 
-      post(source, origin, { type: 'STAGE', id, stage: 'TRANSLATION', detail: `แปลไทย ${i + 1}/${blocks.length}` });
+      post(source, origin, { type: 'STAGE', id: id, stage: 'TRANSLATION', detail: 'แปลไทย ' + (i + 1) + '/' + blocks.length });
       const enInput = blk.isJp ? (blk._enPivot || blk.text) : normalizeEnglishCase(blk.text);
-      const prompt = `>>tha<< ${enInput}`;
+      const prompt = '>>tha<< ' + enInput;
       const maxTokens = Math.min(96, Math.max(28, Math.ceil(enInput.length * 1.8)));
 
       const out = await thPipe(prompt, {
@@ -687,7 +706,7 @@
         max_new_tokens: maxTokens
       });
 
-      let tr = (Array.isArray(out) ? out[0]?.translation_text : out?.translation_text || blk.text).trim();
+      let tr = (Array.isArray(out) ? (out[0] && out[0].translation_text) : (out && out.translation_text) || blk.text).trim();
       tr = tr.replace(/^>>[a-z_]+<<\s*/i, '').trim();
       blk.translated = tr || blk.text;
       setCache(cacheKey, blk.translated);
@@ -696,7 +715,7 @@
   }
 
   async function runJob(source, origin, msg) {
-    const { id, buffer, width, height, mode, srcLang } = msg;
+    const id = msg.id, buffer = msg.buffer, width = msg.width, height = msg.height, mode = msg.mode, srcLang = msg.srcLang;
     const canvas = document.createElement('canvas');
     canvas.width = width;
     canvas.height = height;
@@ -706,12 +725,12 @@
       const ctx = canvas.getContext('2d', { willReadFrequently: true });
       ctx.putImageData(new ImageData(new Uint8ClampedArray(buffer), width, height), 0, 0);
 
-      post(source, origin, { type: 'STAGE', id, stage: 'BUBBLE_CV', detail: 'หาช่องคำพูด' });
+      post(source, origin, { type: 'STAGE', id: id, stage: 'BUBBLE_CV', detail: 'หาช่องคำพูด' });
       const candidates = detectSpeechBubblesCV(ctx, width, height);
 
       stage = 'OCR';
       const blocks = await recognizeBubblesFromCandidates(ctx, candidates, srcLang || 'eng', source, origin, id);
-      post(source, origin, { type: 'OCR_COUNT', id, count: blocks.length });
+      post(source, origin, { type: 'OCR_COUNT', id: id, count: blocks.length });
 
       canvas.width = 0;
       canvas.height = 0;
@@ -721,13 +740,13 @@
         await translateBlocksCompact(blocks, source, origin, id);
       }
 
-      post(source, origin, { type: 'RESULT', id, blocks });
+      post(source, origin, { type: 'RESULT', id: id, blocks: blocks });
     } catch (err) {
       post(source, origin, {
         type: 'ERROR',
-        id,
-        stage,
-        message: err instanceof Error ? `${err.name}: ${err.message}` : String(err)
+        id: id,
+        stage: stage,
+        message: err instanceof Error ? (err.name + ': ' + err.message) : String(err)
       });
     } finally {
       canvas.width = 0;
@@ -735,7 +754,7 @@
     }
   }
 
-  window.addEventListener('message', (event) => {
+  window.addEventListener('message', function (event) {
     const data = event.data;
     if (!data || !data.__mangalens) return;
 
@@ -743,10 +762,10 @@
       post(event.source, event.origin, { type: 'PONG', id: data.id });
     } else if (data.type === 'PREWARM') {
       if (data.mode === 'FULL') {
-        ensureModelPipe(CONFIG.MODEL_EN_TH, event.source, event.origin).catch(() => {});
+        ensureModelPipe(CONFIG.MODEL_EN_TH, event.source, event.origin).catch(function () {});
       }
     } else if (data.type === 'PROCESS_IMAGE') {
-      jobChain = jobChain.then(() => runJob(event.source, event.origin, data)).catch(() => {});
+      jobChain = jobChain.then(function () { return runJob(event.source, event.origin, data); }).catch(function () {});
     }
   });
 
