@@ -2,7 +2,7 @@
 <html lang="th">
 <head>
   <meta charset="utf-8" />
-  <title>MangaLens Local Engine</title>
+  <title>MangaLens Local Engine V3.2</title>
   <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
 </head>
 <body>
@@ -13,87 +13,233 @@
   const CONFIG = {
     TRANSFORMERS_CDN: 'https://cdn.jsdelivr.net/npm/@xenova/transformers@2.17.2',
     TRANSLATION_MODEL: 'Xenova/nllb-200-distilled-600M',
-    OCR_LANGS: 'eng+jpn',
-    OCR_MIN_CONFIDENCE: 45
+    TESS_FAST_PATH: 'https://tessdata.projectnaptha.com/4.0.0_fast',
+    WORD_MIN_CONF: 58,
+    BLOCK_MIN_CONF: 62,
+    BATCH_SIZE: 4,
+    TEXT_CACHE_LIMIT: 150
   };
 
   let ocrWorker = null;
+  let currentOcrLang = '';
   let ocrPromise = null;
   let translator = null;
   let transPromise = null;
+  let jobChain = Promise.resolve();
+  const textCache = new Map(); // Short text-only cache (no image storage)
 
   function post(target, origin, payload) {
     target.postMessage(Object.assign({ __mangalens: true }, payload), origin === 'null' ? '*' : origin);
   }
 
-  function detectSourceLang(text) {
-    const jpMatch = text.match(/[\u3040-\u30FF\u4E00-\u9FAF]/g);
-    return (jpMatch && jpMatch.length >= 1) ? 'jpn_Jpan' : 'eng_Latn';
+  function detectSourceLang(text, hint) {
+    if (hint === 'eng') return 'eng_Latn';
+    if (hint === 'jpn') return 'jpn_Jpan';
+    return /[\u3040-\u30FF\u4E00-\u9FAF]/.test(text) ? 'jpn_Jpan' : 'eng_Latn';
   }
 
-  function groupLinesIntoBlocks(lines) {
-    const blocks = [];
-    for (const line of lines) {
-      const b = line.bbox;
-      const lineH = Math.max(12, b.y1 - b.y0);
+  function isValidMangaWord(w, imgW, imgH) {
+    const text = (w.text || '').trim();
+    if (!text) return false;
+    const conf = w.confidence ?? 0;
+    if (conf < CONFIG.WORD_MIN_CONF) return false;
+
+    const b = w.bbox;
+    if (!b) return false;
+    const bw = b.x1 - b.x0;
+    const bh = b.y1 - b.y0;
+    if (bw < 4 || bh < 6) return false;
+    if (bw > imgW * 0.62 || bh > imgH * 0.35) return false;
+    if (bw / Math.max(1, bh) > 18 || bh / Math.max(1, bw) > 14) return false;
+
+    const validChars = (text.match(/[A-Za-z\u3040-\u30FF\u4E00-\u9FAF]/g) || []).length;
+    const junkChars = (text.match(/[|_=\[\]{}<>\\\/~^+$#@*%¢]/g) || []).length;
+    if (validChars === 0 || junkChars > validChars) return false;
+    if (text.length === 1 && !/[AIai\u3040-\u30FF\u4E00-\u9FAF]/.test(text) && conf < 84) return false;
+
+    return true;
+  }
+
+  function cleanBlockText(text, srcLangHint) {
+    let t = text
+      .replace(/[|_=\[\]{}<>\\~^¢]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim();
+    if (srcLangHint === 'eng') {
+      t = t.replace(/[\u3000-\u30FF\u4E00-\u9FAF]/g, '').replace(/\s+/g, ' ').trim();
+    }
+    return t;
+  }
+
+  function isCleanSpeechBlock(blk, imgW, imgH) {
+    const bw = blk.x1 - blk.x0;
+    const bh = blk.y1 - blk.y0;
+    if (bw < 14 || bh < 10) return false;
+    if (bw > imgW * 0.52 || bh > imgH * 0.42) return false;
+    if (blk.avgConf < CONFIG.BLOCK_MIN_CONF) return false;
+
+    const letters = (blk.text.match(/[A-Za-z\u3040-\u30FF\u4E00-\u9FAF]/g) || []).length;
+    if (letters < 2) return false;
+    if (letters / Math.max(1, blk.text.replace(/\s/g, '').length) < 0.58) return false;
+    return true;
+  }
+
+  function clusterWordsIntoBubbles(words, imgW, imgH, srcLangHint) {
+    if (!words.length) return [];
+
+    const sorted = words.slice().sort((a, b) => {
+      const dy = a.bbox.y0 - b.bbox.y0;
+      return Math.abs(dy) > 8 ? dy : (a.bbox.x0 - b.bbox.x0);
+    });
+
+    const lines = [];
+    for (const w of sorted) {
+      const b = w.bbox;
+      const wh = Math.max(8, b.y1 - b.y0);
+      const cy = (b.y0 + b.y1) * 0.5;
+      let placed = false;
+
+      for (const ln of lines) {
+        const lcy = (ln.y0 + ln.y1) * 0.5;
+        const lh = Math.max(8, ln.y1 - ln.y0);
+        const sameRow = Math.abs(cy - lcy) <= Math.max(wh, lh) * 0.52;
+        const gapX = Math.max(b.x0 - ln.x1, ln.x0 - b.x1);
+        const closeX = gapX <= Math.max(wh, lh) * 1.35;
+        const heightSim = Math.min(wh, lh) / Math.max(wh, lh) >= 0.48;
+        const mergedW = Math.max(ln.x1, b.x1) - Math.min(ln.x0, b.x0);
+
+        if (sameRow && closeX && heightSim && mergedW <= imgW * 0.46) {
+          ln.words.push(w);
+          ln.x0 = Math.min(ln.x0, b.x0);
+          ln.y0 = Math.min(ln.y0, b.y0);
+          ln.x1 = Math.max(ln.x1, b.x1);
+          ln.y1 = Math.max(ln.y1, b.y1);
+          placed = true;
+          break;
+        }
+      }
+
+      if (!placed) {
+        lines.push({ x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1, words: [w] });
+      }
+    }
+
+    for (const ln of lines) {
+      ln.words.sort((a, b) => a.bbox.x0 - b.bbox.x0);
+      const isJp = ln.words.some((w) => /[\u3040-\u30FF\u4E00-\u9FAF]/.test(w.text));
+      ln.text = ln.words.map((w) => w.text.trim()).join(isJp ? '' : ' ');
+    }
+
+    lines.sort((a, b) => a.y0 - b.y0);
+    const bubbles = [];
+
+    for (const ln of lines) {
+      const lh = Math.max(8, ln.y1 - ln.y0);
+      const lcx = (ln.x0 + ln.x1) * 0.5;
       let merged = false;
 
-      for (const blk of blocks) {
-        const padX = Math.max(20, lineH * 1.2);
-        const padY = Math.max(16, lineH * 1.1);
-        const overlapX = b.x0 <= blk.x1 + padX && b.x1 >= blk.x0 - padX;
-        const overlapY = b.y0 <= blk.y1 + padY && b.y1 >= blk.y0 - padY;
+      for (const bub of bubbles) {
+        const avgLh = bub.lineHSum / bub.lines.length;
+        const bcx = (bub.x0 + bub.x1) * 0.5;
+        const gapY = ln.y0 - bub.y1;
 
-        if (overlapX && overlapY) {
-          blk.x0 = Math.min(blk.x0, b.x0);
-          blk.y0 = Math.min(blk.y0, b.y0);
-          blk.x1 = Math.max(blk.x1, b.x1);
-          blk.y1 = Math.max(blk.y1, b.y1);
-          blk.texts.push(line.text);
+        const overlapX = Math.min(bub.x1, ln.x1) - Math.max(bub.x0, ln.x0);
+        const minW = Math.min(bub.x1 - bub.x0, ln.x1 - ln.x0);
+        const alignedX = overlapX > minW * 0.25 || Math.abs(lcx - bcx) <= Math.max(bub.x1 - bub.x0, ln.x1 - ln.x0) * 0.35;
+        const closeY = gapY >= -avgLh * 0.3 && gapY <= avgLh * 0.9;
+        const fontSim = Math.min(lh, avgLh) / Math.max(lh, avgLh) >= 0.55;
+
+        const newW = Math.max(bub.x1, ln.x1) - Math.min(bub.x0, ln.x0);
+        const newH = Math.max(bub.y1, ln.y1) - Math.min(bub.y0, ln.y0);
+
+        if (alignedX && closeY && fontSim && newW <= imgW * 0.46 && newH <= imgH * 0.38) {
+          bub.lines.push(ln);
+          bub.words.push(...ln.words);
+          bub.x0 = Math.min(bub.x0, ln.x0);
+          bub.y0 = Math.min(bub.y0, ln.y0);
+          bub.x1 = Math.max(bub.x1, ln.x1);
+          bub.y1 = Math.max(bub.y1, ln.y1);
+          bub.lineHSum += lh;
           merged = true;
           break;
         }
       }
 
       if (!merged) {
-        blocks.push({ x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1, texts: [line.text] });
+        bubbles.push({
+          x0: ln.x0,
+          y0: ln.y0,
+          x1: ln.x1,
+          y1: ln.y1,
+          lineHSum: lh,
+          lines: [ln],
+          words: [...ln.words]
+        });
       }
     }
 
-    return blocks
-      .map((blk) => {
-        const text = blk.texts.join(' ').replace(/\s+/g, ' ').trim();
+    return bubbles
+      .map((bub) => {
+        bub.lines.sort((a, b) => a.y0 - b.y0);
+        const isJp = bub.lines.some((l) => /[\u3040-\u30FF\u4E00-\u9FAF]/.test(l.text));
+        const joined = bub.lines.map((l) => l.text).join(isJp ? '' : ' ');
+        const text = cleanBlockText(joined, srcLangHint);
+        const avgConf = bub.words.reduce((s, w) => s + (w.confidence ?? 70), 0) / Math.max(1, bub.words.length);
         return {
-          x0: blk.x0,
-          y0: blk.y0,
-          x1: blk.x1,
-          y1: blk.y1,
+          x0: bub.x0,
+          y0: bub.y0,
+          x1: bub.x1,
+          y1: bub.y1,
+          wordBoxes: bub.words.map((w) => ({
+            x0: w.bbox.x0,
+            y0: w.bbox.y0,
+            x1: w.bbox.x1,
+            y1: w.bbox.y1
+          })),
           text,
-          srcLang: detectSourceLang(text)
+          avgConf,
+          srcLang: detectSourceLang(text, srcLangHint)
         };
       })
-      .filter((blk) => blk.text.length >= 2);
+      .filter((blk) => isCleanSpeechBlock(blk, imgW, imgH));
   }
 
-  async function ensureOcr(source, origin) {
-    if (ocrWorker) return ocrWorker;
-    if (ocrPromise) return ocrPromise;
+  async function ensureOcr(source, origin, langSpec) {
+    const targetLang = langSpec === 'eng' ? 'eng' : (langSpec === 'jpn' ? 'jpn+jpn_vert' : 'eng+jpn');
+    if (ocrWorker && currentOcrLang === targetLang) return ocrWorker;
 
-    post(source, origin, { type: 'STATUS', engine: 'ocr', status: 'LOADING', detail: 'init Tesseract' });
+    if (ocrPromise) {
+      await ocrPromise.catch(() => {});
+      if (ocrWorker && currentOcrLang === targetLang) return ocrWorker;
+    }
+
+    post(source, origin, { type: 'STATUS', engine: 'ocr', status: 'LOADING', detail: `init ${targetLang}` });
     ocrPromise = (async () => {
       try {
-        if (!window.Tesseract || typeof window.Tesseract.createWorker !== 'function') {
-          throw new Error('Tesseract.js failed to load in engine.html');
+        if (ocrWorker) {
+          try { await ocrWorker.terminate(); } catch (_) {}
+          ocrWorker = null;
         }
-        const worker = await window.Tesseract.createWorker(CONFIG.OCR_LANGS, 1, {
-          logger: (m) => {
-            if (m && m.status) {
-              const pct = typeof m.progress === 'number' ? ` ${Math.round(m.progress * 100)}%` : '';
-              post(source, origin, { type: 'STATUS', engine: 'ocr', status: 'LOADING', detail: `${m.status}${pct}` });
-            }
+        const logger = (m) => {
+          if (m && m.status) {
+            const pct = typeof m.progress === 'number' ? ` ${Math.round(m.progress * 100)}%` : '';
+            post(source, origin, { type: 'STATUS', engine: 'ocr', status: 'LOADING', detail: `${m.status}${pct}` });
           }
-        });
+        };
+
+        let worker;
+        try {
+          worker = await window.Tesseract.createWorker(targetLang, 1, {
+            langPath: CONFIG.TESS_FAST_PATH,
+            logger
+          });
+        } catch (_) {
+          worker = await window.Tesseract.createWorker(targetLang, 1, { logger });
+        }
+
+        await worker.setParameters({ tessedit_pageseg_mode: '11' });
         ocrWorker = worker;
+        currentOcrLang = targetLang;
         post(source, origin, { type: 'STATUS', engine: 'ocr', status: 'READY', detail: '' });
         return worker;
       } catch (err) {
@@ -110,13 +256,13 @@
     if (translator) return translator;
     if (transPromise) return transPromise;
 
-    post(source, origin, { type: 'STATUS', engine: 'translation', status: 'LOADING', detail: 'loading Transformers.js' });
+    post(source, origin, { type: 'STATUS', engine: 'translation', status: 'LOADING', detail: 'loading NLLB' });
     transPromise = (async () => {
       try {
         const transformers = await import(CONFIG.TRANSFORMERS_CDN);
         transformers.env.allowLocalModels = false;
         transformers.env.useBrowserCache = true;
-        if (transformers.env.backends && transformers.env.backends.onnx && transformers.env.backends.onnx.wasm) {
+        if (transformers.env.backends?.onnx?.wasm) {
           transformers.env.backends.onnx.wasm.numThreads = 1;
           transformers.env.backends.onnx.wasm.proxy = false;
         }
@@ -144,8 +290,95 @@
     return transPromise;
   }
 
-  async function handleProcess(source, origin, msg) {
-    const { id, buffer, width, height, mode } = msg;
+  function normalizeInputForNllb(text, srcLang) {
+    if (srcLang === 'eng_Latn' && text === text.toUpperCase()) {
+      return text.toLowerCase().replace(/(^\s*[a-z]|[.!?]\s+[a-z]|\bi\b)/g, (c) => c.toUpperCase());
+    }
+    return text;
+  }
+
+  function setCache(key, val) {
+    if (textCache.size >= CONFIG.TEXT_CACHE_LIMIT) {
+      const oldest = textCache.keys().next().value;
+      textCache.delete(oldest);
+    }
+    textCache.set(key, val);
+  }
+
+  async function translateBlocksFast(pipe, blocks, source, origin, id) {
+    const byLang = new Map();
+    for (const blk of blocks) {
+      const norm = normalizeInputForNllb(blk.text, blk.srcLang);
+      const cacheKey = `${blk.srcLang}:${norm}`;
+      if (textCache.has(cacheKey)) {
+        blk.translated = textCache.get(cacheKey);
+        continue;
+      }
+      blk._norm = norm;
+      blk._cacheKey = cacheKey;
+      if (!byLang.has(blk.srcLang)) byLang.set(blk.srcLang, []);
+      byLang.get(blk.srcLang).push(blk);
+    }
+
+    let doneCount = blocks.filter((b) => b.translated).length;
+    for (const [srcLang, list] of byLang.entries()) {
+      for (let i = 0; i < list.length; i += CONFIG.BATCH_SIZE) {
+        const chunk = list.slice(i, i + CONFIG.BATCH_SIZE);
+        post(source, origin, {
+          type: 'STAGE',
+          id,
+          stage: 'TRANSLATION',
+          detail: `${Math.min(blocks.length, doneCount + chunk.length)}/${blocks.length}`
+        });
+
+        const inputs = chunk.map((b) => b._norm);
+        const maxLen = Math.max(...inputs.map((s) => s.length));
+        const maxTokens = Math.min(96, Math.max(28, Math.ceil(maxLen * 1.6)));
+
+        try {
+          const out = await pipe(inputs, {
+            src_lang: srcLang,
+            tgt_lang: 'tha_Thai',
+            num_beams: 1,
+            do_sample: false,
+            max_new_tokens: maxTokens
+          });
+          if (Array.isArray(out) && out.length === chunk.length) {
+            for (let k = 0; k < chunk.length; k++) {
+              const tr = (out[k]?.translation_text || chunk[k].text).trim();
+              chunk[k].translated = tr;
+              setCache(chunk[k]._cacheKey, tr);
+            }
+          } else {
+            throw new Error('Batch mismatch');
+          }
+        } catch (_) {
+          for (const item of chunk) {
+            const singleOut = await pipe(item._norm, {
+              src_lang: srcLang,
+              tgt_lang: 'tha_Thai',
+              num_beams: 1,
+              do_sample: false,
+              max_new_tokens: maxTokens
+            });
+            const tr = (Array.isArray(singleOut) ? singleOut[0]?.translation_text : singleOut?.translation_text || item.text).trim();
+            item.translated = tr;
+            setCache(item._cacheKey, tr);
+          }
+        }
+
+        doneCount += chunk.length;
+      }
+    }
+
+    for (const blk of blocks) {
+      delete blk._norm;
+      delete blk._cacheKey;
+    }
+  }
+
+  async function runJob(source, origin, msg) {
+    const { id, buffer, width, height, mode, srcLang } = msg;
     const canvas = document.createElement('canvas');
     canvas.width = width;
     canvas.height = height;
@@ -153,53 +386,38 @@
 
     try {
       const ctx = canvas.getContext('2d');
-      const imgData = new ImageData(new Uint8ClampedArray(buffer), width, height);
-      ctx.putImageData(imgData, 0, 0);
+      ctx.putImageData(new ImageData(new Uint8ClampedArray(buffer), width, height), 0, 0);
 
-      post(source, origin, { type: 'STAGE', id, stage: 'OCR', detail: 'recognizing' });
-      const worker = await ensureOcr(source, origin);
+      post(source, origin, { type: 'STAGE', id, stage: 'OCR', detail: 'fast scan' });
+      const worker = await ensureOcr(source, origin, srcLang || 'eng');
       const res = await worker.recognize(canvas, {}, { blocks: true, text: true });
-      const data = (res && res.data) || {};
+      const data = res?.data || {};
 
-      const rawLines = [];
-      if (Array.isArray(data.blocks)) {
+      const rawWords = [];
+      if (Array.isArray(data.words) && data.words.length > 0) {
+        for (const w of data.words) {
+          if (isValidMangaWord(w, width, height)) rawWords.push(w);
+        }
+      } else if (Array.isArray(data.blocks)) {
         for (const block of data.blocks) {
           for (const para of block.paragraphs || []) {
             for (const line of para.lines || []) {
-              const text = (line.text || '').trim();
-              if (text && (line.confidence ?? 100) >= CONFIG.OCR_MIN_CONFIDENCE && line.bbox) {
-                rawLines.push({ text, bbox: line.bbox });
+              for (const w of line.words || []) {
+                if (isValidMangaWord(w, width, height)) rawWords.push(w);
               }
             }
           }
         }
-      } else if (Array.isArray(data.lines)) {
-        for (const line of data.lines) {
-          const text = (line.text || '').trim();
-          if (text && (line.confidence ?? 100) >= CONFIG.OCR_MIN_CONFIDENCE && line.bbox) {
-            rawLines.push({ text, bbox: line.bbox });
-          }
-        }
       }
 
-      const blocks = groupLinesIntoBlocks(rawLines);
+      const blocks = clusterWordsIntoBubbles(rawWords, width, height, srcLang || 'eng');
       post(source, origin, { type: 'OCR_COUNT', id, count: blocks.length });
 
       if (blocks.length > 0 && mode === 'FULL') {
         stage = 'TRANSLATION';
-        post(source, origin, { type: 'STAGE', id, stage: 'TRANSLATION', detail: 'preparing' });
+        post(source, origin, { type: 'STAGE', id, stage: 'TRANSLATION', detail: 'loading model' });
         const pipe = await ensureTranslator(source, origin);
-
-        for (let i = 0; i < blocks.length; i++) {
-          post(source, origin, { type: 'STAGE', id, stage: 'TRANSLATION', detail: `${i + 1}/${blocks.length}` });
-          const out = await pipe(blocks[i].text, {
-            src_lang: blocks[i].srcLang,
-            tgt_lang: 'tha_Thai',
-            max_new_tokens: 128
-          });
-          const translated = Array.isArray(out) ? out[0]?.translation_text : out?.translation_text;
-          blocks[i].translated = (translated || blocks[i].text).trim();
-        }
+        await translateBlocksFast(pipe, blocks, source, origin, id);
       }
 
       post(source, origin, { type: 'RESULT', id, blocks });
@@ -222,8 +440,11 @@
 
     if (data.type === 'PING') {
       post(event.source, event.origin, { type: 'PONG', id: data.id });
+    } else if (data.type === 'PREWARM') {
+      ensureOcr(event.source, event.origin, data.srcLang || 'eng').catch(() => {});
+      if (data.mode === 'FULL') ensureTranslator(event.source, event.origin).catch(() => {});
     } else if (data.type === 'PROCESS_IMAGE') {
-      handleProcess(event.source, event.origin, data);
+      jobChain = jobChain.then(() => runJob(event.source, event.origin, data)).catch(() => {});
     }
   });
 
