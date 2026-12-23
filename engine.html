@@ -2,7 +2,7 @@
 <html lang="th">
 <head>
   <meta charset="utf-8" />
-  <title>MangaLens Local Engine V3.2</title>
+  <title>MangaLens Local Engine V3.3</title>
   <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
 </head>
 <body>
@@ -12,30 +12,35 @@
 
   const CONFIG = {
     TRANSFORMERS_CDN: 'https://cdn.jsdelivr.net/npm/@xenova/transformers@2.17.2',
-    TRANSLATION_MODEL: 'Xenova/nllb-200-distilled-600M',
+    MODELS: {
+      m2m: 'Xenova/m2m100_418M',               // ~470MB (Safe for 4GB RAM iPad Air 4)
+      nllb: 'Xenova/nllb-200-distilled-600M'   // ~895MB (Heavy fallback)
+    },
     TESS_FAST_PATH: 'https://tessdata.projectnaptha.com/4.0.0_fast',
     WORD_MIN_CONF: 58,
     BLOCK_MIN_CONF: 62,
-    BATCH_SIZE: 4,
     TEXT_CACHE_LIMIT: 150
   };
 
   let ocrWorker = null;
   let currentOcrLang = '';
   let ocrPromise = null;
+
   let translator = null;
+  let currentModelKey = '';
   let transPromise = null;
+
   let jobChain = Promise.resolve();
-  const textCache = new Map(); // Short text-only cache (no image storage)
+  const textCache = new Map();
 
   function post(target, origin, payload) {
     target.postMessage(Object.assign({ __mangalens: true }, payload), origin === 'null' ? '*' : origin);
   }
 
-  function detectSourceLang(text, hint) {
-    if (hint === 'eng') return 'eng_Latn';
-    if (hint === 'jpn') return 'jpn_Jpan';
-    return /[\u3040-\u30FF\u4E00-\u9FAF]/.test(text) ? 'jpn_Jpan' : 'eng_Latn';
+  function isJapaneseText(text, hint) {
+    if (hint === 'eng') return false;
+    if (hint === 'jpn') return true;
+    return /[\u3040-\u30FF\u4E00-\u9FAF]/.test(text);
   }
 
   function isValidMangaWord(w, imgW, imgH) {
@@ -198,7 +203,7 @@
           })),
           text,
           avgConf,
-          srcLang: detectSourceLang(text, srcLangHint)
+          isJp: isJapaneseText(text, srcLangHint)
         };
       })
       .filter((blk) => isCleanSpeechBlock(blk, imgW, imgH));
@@ -252,13 +257,25 @@
     return ocrPromise;
   }
 
-  async function ensureTranslator(source, origin) {
-    if (translator) return translator;
-    if (transPromise) return transPromise;
+  // Monotonic multi-file byte progress aggregator (Never jumps backwards!)
+  async function ensureTranslator(source, origin, modelKey) {
+    const key = modelKey === 'nllb' ? 'nllb' : 'm2m';
+    const modelId = CONFIG.MODELS[key];
 
-    post(source, origin, { type: 'STATUS', engine: 'translation', status: 'LOADING', detail: 'loading NLLB' });
+    if (translator && currentModelKey === key) return { pipe: translator, key };
+    if (transPromise) {
+      await transPromise.catch(() => {});
+      if (translator && currentModelKey === key) return { pipe: translator, key };
+    }
+
+    post(source, origin, { type: 'STATUS', engine: 'translation', status: 'LOADING', detail: `init ${key.toUpperCase()}` });
     transPromise = (async () => {
       try {
+        if (translator && typeof translator.dispose === 'function') {
+          try { await translator.dispose(); } catch (_) {}
+        }
+        translator = null;
+
         const transformers = await import(CONFIG.TRANSFORMERS_CDN);
         transformers.env.allowLocalModels = false;
         transformers.env.useBrowserCache = true;
@@ -267,19 +284,50 @@
           transformers.env.backends.onnx.wasm.proxy = false;
         }
 
-        const pipe = await transformers.pipeline('translation', CONFIG.TRANSLATION_MODEL, {
+        const fileMap = new Map();
+        let maxPctSeen = 0;
+
+        const pipe = await transformers.pipeline('translation', modelId, {
           quantized: true,
           progress_callback: (p) => {
-            if (p && p.status) {
-              const pct = typeof p.progress === 'number' ? ` ${Math.round(p.progress)}%` : '';
-              post(source, origin, { type: 'STATUS', engine: 'translation', status: 'LOADING', detail: `${p.status}${pct}` });
+            if (!p) return;
+            if (p.file) {
+              const rec = fileMap.get(p.file) || { loaded: 0, total: 0 };
+              if (typeof p.loaded === 'number') rec.loaded = Math.max(rec.loaded, p.loaded);
+              if (typeof p.total === 'number' && p.total > 0) rec.total = p.total;
+              if (p.status === 'done' && rec.total > 0) rec.loaded = rec.total;
+              fileMap.set(p.file, rec);
+
+              let sumLoaded = 0;
+              let sumTotal = 0;
+              for (const v of fileMap.values()) {
+                sumLoaded += v.loaded;
+                sumTotal += v.total;
+              }
+              if (sumTotal > 0) {
+                const mbLoaded = Math.round(sumLoaded / 1048576);
+                const mbTotal = Math.round(sumTotal / 1048576);
+                const rawPct = Math.min(100, Math.round((sumLoaded / sumTotal) * 100));
+                maxPctSeen = Math.max(maxPctSeen, rawPct);
+                post(source, origin, {
+                  type: 'STATUS',
+                  engine: 'translation',
+                  status: 'LOADING',
+                  detail: `DL ${mbLoaded}/${mbTotal}MB (${maxPctSeen}%)`
+                });
+                return;
+              }
+            }
+            if (p.status === 'ready') {
+              post(source, origin, { type: 'STATUS', engine: 'translation', status: 'READY', detail: '' });
             }
           }
         });
 
         translator = pipe;
+        currentModelKey = key;
         post(source, origin, { type: 'STATUS', engine: 'translation', status: 'READY', detail: '' });
-        return pipe;
+        return { pipe, key };
       } catch (err) {
         transPromise = null;
         post(source, origin, { type: 'STATUS', engine: 'translation', status: 'ERROR', detail: '' });
@@ -290,8 +338,8 @@
     return transPromise;
   }
 
-  function normalizeInputForNllb(text, srcLang) {
-    if (srcLang === 'eng_Latn' && text === text.toUpperCase()) {
+  function normalizeEnglishCase(text, isJp) {
+    if (!isJp && text === text.toUpperCase()) {
       return text.toLowerCase().replace(/(^\s*[a-z]|[.!?]\s+[a-z]|\bi\b)/g, (c) => c.toUpperCase());
     }
     return text;
@@ -299,86 +347,51 @@
 
   function setCache(key, val) {
     if (textCache.size >= CONFIG.TEXT_CACHE_LIMIT) {
-      const oldest = textCache.keys().next().value;
-      textCache.delete(oldest);
+      textCache.delete(textCache.keys().next().value);
     }
     textCache.set(key, val);
   }
 
-  async function translateBlocksFast(pipe, blocks, source, origin, id) {
-    const byLang = new Map();
-    for (const blk of blocks) {
-      const norm = normalizeInputForNllb(blk.text, blk.srcLang);
-      const cacheKey = `${blk.srcLang}:${norm}`;
+  // Low-RAM sequential greedy translation (prevents WASM memory spikes on 4GB iPad)
+  async function translateBlocksLowRam(pipe, modelKey, blocks, source, origin, id) {
+    for (let i = 0; i < blocks.length; i++) {
+      const blk = blocks[i];
+      const norm = normalizeEnglishCase(blk.text, blk.isJp);
+      const srcCode = modelKey === 'nllb'
+        ? (blk.isJp ? 'jpn_Jpan' : 'eng_Latn')
+        : (blk.isJp ? 'ja' : 'en');
+      const tgtCode = modelKey === 'nllb' ? 'tha_Thai' : 'th';
+      const cacheKey = `${modelKey}:${srcCode}:${norm}`;
+
       if (textCache.has(cacheKey)) {
         blk.translated = textCache.get(cacheKey);
         continue;
       }
-      blk._norm = norm;
-      blk._cacheKey = cacheKey;
-      if (!byLang.has(blk.srcLang)) byLang.set(blk.srcLang, []);
-      byLang.get(blk.srcLang).push(blk);
-    }
 
-    let doneCount = blocks.filter((b) => b.translated).length;
-    for (const [srcLang, list] of byLang.entries()) {
-      for (let i = 0; i < list.length; i += CONFIG.BATCH_SIZE) {
-        const chunk = list.slice(i, i + CONFIG.BATCH_SIZE);
-        post(source, origin, {
-          type: 'STAGE',
-          id,
-          stage: 'TRANSLATION',
-          detail: `${Math.min(blocks.length, doneCount + chunk.length)}/${blocks.length}`
-        });
+      post(source, origin, {
+        type: 'STAGE',
+        id,
+        stage: 'TRANSLATION',
+        detail: `แปลช่อง ${i + 1}/${blocks.length}`
+      });
 
-        const inputs = chunk.map((b) => b._norm);
-        const maxLen = Math.max(...inputs.map((s) => s.length));
-        const maxTokens = Math.min(96, Math.max(28, Math.ceil(maxLen * 1.6)));
+      const maxTokens = Math.min(88, Math.max(24, Math.ceil(norm.length * 1.6)));
+      const out = await pipe(norm, {
+        src_lang: srcCode,
+        tgt_lang: tgtCode,
+        num_beams: 1,
+        do_sample: false,
+        max_new_tokens: maxTokens
+      });
 
-        try {
-          const out = await pipe(inputs, {
-            src_lang: srcLang,
-            tgt_lang: 'tha_Thai',
-            num_beams: 1,
-            do_sample: false,
-            max_new_tokens: maxTokens
-          });
-          if (Array.isArray(out) && out.length === chunk.length) {
-            for (let k = 0; k < chunk.length; k++) {
-              const tr = (out[k]?.translation_text || chunk[k].text).trim();
-              chunk[k].translated = tr;
-              setCache(chunk[k]._cacheKey, tr);
-            }
-          } else {
-            throw new Error('Batch mismatch');
-          }
-        } catch (_) {
-          for (const item of chunk) {
-            const singleOut = await pipe(item._norm, {
-              src_lang: srcLang,
-              tgt_lang: 'tha_Thai',
-              num_beams: 1,
-              do_sample: false,
-              max_new_tokens: maxTokens
-            });
-            const tr = (Array.isArray(singleOut) ? singleOut[0]?.translation_text : singleOut?.translation_text || item.text).trim();
-            item.translated = tr;
-            setCache(item._cacheKey, tr);
-          }
-        }
-
-        doneCount += chunk.length;
-      }
-    }
-
-    for (const blk of blocks) {
-      delete blk._norm;
-      delete blk._cacheKey;
+      const tr = (Array.isArray(out) ? out[0]?.translation_text : out?.translation_text || blk.text).trim();
+      blk.translated = tr;
+      setCache(cacheKey, tr);
     }
   }
 
   async function runJob(source, origin, msg) {
-    const { id, buffer, width, height, mode, srcLang } = msg;
+    const { id, buffer, width, height, mode, srcLang, modelKey } = msg;
     const canvas = document.createElement('canvas');
     canvas.width = width;
     canvas.height = height;
@@ -388,10 +401,14 @@
       const ctx = canvas.getContext('2d');
       ctx.putImageData(new ImageData(new Uint8ClampedArray(buffer), width, height), 0, 0);
 
-      post(source, origin, { type: 'STAGE', id, stage: 'OCR', detail: 'fast scan' });
+      post(source, origin, { type: 'STAGE', id, stage: 'OCR', detail: 'สแกนคำ' });
       const worker = await ensureOcr(source, origin, srcLang || 'eng');
       const res = await worker.recognize(canvas, {}, { blocks: true, text: true });
       const data = res?.data || {};
+
+      // Free pixel canvas immediately BEFORE loading/running LLM to save RAM on iPad!
+      canvas.width = 0;
+      canvas.height = 0;
 
       const rawWords = [];
       if (Array.isArray(data.words) && data.words.length > 0) {
@@ -415,9 +432,8 @@
 
       if (blocks.length > 0 && mode === 'FULL') {
         stage = 'TRANSLATION';
-        post(source, origin, { type: 'STAGE', id, stage: 'TRANSLATION', detail: 'loading model' });
-        const pipe = await ensureTranslator(source, origin);
-        await translateBlocksFast(pipe, blocks, source, origin, id);
+        const { pipe, key } = await ensureTranslator(source, origin, modelKey || 'm2m');
+        await translateBlocksLowRam(pipe, key, blocks, source, origin, id);
       }
 
       post(source, origin, { type: 'RESULT', id, blocks });
@@ -442,7 +458,9 @@
       post(event.source, event.origin, { type: 'PONG', id: data.id });
     } else if (data.type === 'PREWARM') {
       ensureOcr(event.source, event.origin, data.srcLang || 'eng').catch(() => {});
-      if (data.mode === 'FULL') ensureTranslator(event.source, event.origin).catch(() => {});
+      if (data.mode === 'FULL') {
+        ensureTranslator(event.source, event.origin, data.modelKey || 'm2m').catch(() => {});
+      }
     } else if (data.type === 'PROCESS_IMAGE') {
       jobChain = jobChain.then(() => runJob(event.source, event.origin, data)).catch(() => {});
     }
