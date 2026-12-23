@@ -1,0 +1,3948 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="utf-8" />
+  <title>MangaLens Local Engine V10 (YOLO26n + PaddleOCR + Bergamot)</title>
+  <script>
+    // Patch WebAssembly.Memory ceiling BEFORE loading any WASM library (Fixes iPad Safari 4GiB RangeError)
+    (function () {
+      if (typeof WebAssembly === 'undefined' || !WebAssembly.Memory) return;
+      var NativeMemory = WebAssembly.Memory;
+      var ceilingLadder = Array.of(32768, 24576, 16384, 12288, 8192, 6144, 4096);
+      var SafeMemory = function (desc) {
+        if (desc && typeof desc.maximum === 'number' && desc.maximum > 8192) {
+          try {
+            return new NativeMemory(desc);
+          } catch (_) {
+            for (var i = 0; i < ceilingLadder.length; i++) {
+              var cap = ceilingLadder.at(i);
+              if (cap >= desc.maximum || cap < (desc.initial || 1)) continue;
+              try {
+                return new NativeMemory({
+                  initial: desc.initial,
+                  maximum: cap,
+                  shared: Boolean(desc.shared)
+                });
+              } catch (_e) {}
+            }
+            return new NativeMemory({ initial: desc.initial || 256 });
+          }
+        }
+        return new NativeMemory(desc);
+      };
+      SafeMemory.prototype = NativeMemory.prototype;
+      Object.setPrototypeOf(SafeMemory, NativeMemory);
+      WebAssembly.Memory = SafeMemory;
+    })();
+  </script>
+  <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/ort.wasm.min.js"></script>
+  <script src="https://cdn.jsdelivr.net/gh/mozilla-firefox/firefox@2c8de06acae0/toolkit/components/translations/bergamot-translator/bergamot-translator.js"></script>
+</head>
+<body>
+<script>
+(function () {
+  'use strict';
+
+  if (navigator.storage && typeof navigator.storage.persist === 'function') {
+    navigator.storage.persist().catch(function () {});
+  }
+
+  const CONFIG = {
+    // Primary translation engine: Mozilla Bergamot WASM v0.6.0 (v3.0, single-threaded, Safari safe)
+    BERGAMOT_CACHE_NAME: 'mangalens-bergamot-v1',
+    BERGAMOT_WASM_URLS: [
+      './bergamot-translator.wasm',
+      'https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-wasm/05082c31-aee8-4249-9e01-c1865afd7520.wasm'
+    ],
+    BERGAMOT_MODELS: {
+      'en-th': {
+        from: 'en',
+        to: 'th',
+        label: 'Bergamot EN→TH',
+        approxMB: 34,
+        model: [
+          'https://huggingface.co/TiberiuCristianLeon/Bergamot/resolve/main/base-memory/enth/model.enth.intgemm.alphas.bin',
+          'https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models/20260522192810--5cccab3e-c1fb-4de9-b2a1-607dc2280cb2--f3cb18dc-47f6-4ad8-bede-9319e0e6c88c.bin'
+        ],
+        lex: [
+          'https://huggingface.co/TiberiuCristianLeon/Bergamot/resolve/main/base-memory/enth/lex.50.50.enth.s2t.bin',
+          'https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models/20260522192813--1deee5a6-eaef-4499-9443-20093491c48e--6300f5fe-62db-4288-8c14-7f1cee1b6a97.bin'
+        ],
+        vocab: [
+          'https://huggingface.co/TiberiuCristianLeon/Bergamot/resolve/main/base-memory/enth/vocab.enth.spm',
+          'https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models/20260522192803--a787bf34-c470-405e-a69c-83fa1f38afe4--bf006223-e68d-4785-b86a-040edbb6a6a4.spm'
+        ]
+      },
+      'ja-en': {
+        from: 'ja',
+        to: 'en',
+        label: 'Bergamot JA→EN',
+        approxMB: 52,
+        model: [
+          'https://huggingface.co/TiberiuCristianLeon/Bergamot/resolve/main/base-memory/jaen/model.jaen.intgemm.alphas.bin',
+          'https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models/2b066368-11b5-4cee-92e8-e6156b334f80.bin'
+        ],
+        lex: [
+          'https://huggingface.co/TiberiuCristianLeon/Bergamot/resolve/main/base-memory/jaen/lex.50.50.jaen.s2t.bin',
+          'https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models/4e6b3270-8a2f-491d-b717-f99749328622.bin'
+        ],
+        vocab: [
+          'https://huggingface.co/TiberiuCristianLeon/Bergamot/resolve/main/base-memory/jaen/vocab.jaen.spm',
+          'https://firefox-settings-attachments.cdn.mozilla.net/main-workspace/translations-models/6f4898e3-ebaa-4a79-a1af-93a4f65b96fa.spm'
+        ]
+      }
+    },
+    // Fallback only: Transformers.js v2.17.2 uses iOS-compatible single-threaded WASM (no 4GiB reservation crash)
+    TRANSFORMERS_CDN: 'https://cdn.jsdelivr.net/npm/@xenova/transformers@2.17.2',
+    MODEL_EN_TH: 'Xenova/opus-mt-en-mul', // ~112MB quantized int8
+    MODEL_JA_EN: 'Xenova/opus-mt-ja-en',  // ~108MB quantized int8
+    TESS_FAST_PATH: 'https://tessdata.projectnaptha.com/4.0.0',
+    YOLO_MODEL_URL: 'https://huggingface.co/Kiuyha/Manga-Bubble-YOLO/resolve/main/onnx/yolo26n.onnx',
+    YOLO_CACHE_NAME: 'mangalens-models-v1',
+    YOLO_IMG_SIZE: 1024,
+    YOLO_CONF: 0.25,
+    PADDLE_EN_REC_URL: 'https://huggingface.co/Kiuyha/paddleocr-onnx/resolve/main/languages/english/rec.onnx',
+    PADDLE_CACHE_NAME: 'mangalens-models-v1',
+    PADDLE_REC_H: 48,
+    PADDLE_BATCH_SIZE: 4,
+    PADDLE_MIN_CONF: 0.55,
+    ORT_WASM_PATHS: 'https://cdn.jsdelivr.net/npm/onnxruntime-web@1.22.0/dist/',
+    WORD_MIN_CONF: 24,
+    BLOCK_MIN_CONF: 40,
+    TEXT_CACHE_LIMIT: 250
+  };
+
+  let yoloSession = null;
+  let yoloPromise = null;
+  let paddleEnSession = null;
+  let paddleEnPromise = null;
+
+  let tfMod = null;
+  let ocrWorker = null;
+  let currentOcrLang = '';
+  let ocrPromise = null;
+
+  let activePipe = null;
+  let activeModelId = '';
+  let pipePromise = null;
+
+  let bergamotMod = null;
+  let bergamotService = null;
+  let bergamotInitPromise = null;
+  const bergamotModels = new Map();
+  const bergamotModelPromises = new Map();
+
+  let jobChain = Promise.resolve();
+  const textCache = new Map();
+
+  function post(target, origin, payload) {
+    const safeOrigin = (!origin || origin === 'null') ? '*' : origin;
+    target.postMessage(Object.assign({ __mangalens: true }, payload), safeOrigin);
+  }
+
+  function isJapaneseText(text, hint) {
+    if (hint === 'eng') return false;
+    if (hint === 'jpn') return true;
+    return /[\u3040-\u30FF\u4E00-\u9FAF]/.test(text);
+  }
+
+  async function releaseOcrWorkerRam(source, origin) {
+    if (ocrWorker) {
+      try { await ocrWorker.terminate(); } catch (_) {}
+      ocrWorker = null;
+      currentOcrLang = '';
+      ocrPromise = null;
+      if (source) post(source, origin, { type: 'STATUS', engine: 'ocr', status: 'READY', detail: '' });
+    }
+  }
+
+  // =========================================================================
+  // 1. V5 PIXEL-EXACT "PHOTOSHOP MAGIC-WAND" BUBBLE DETECTOR
+  //    (Hole-Fill + Chamfer Distance Watershed Split + Open-Edge Glyph Cluster)
+  // =========================================================================
+  function estimatePaperWhite(luma) {
+    const hist = new Int32Array(256);
+    for (let i = 0; i < luma.length; i++) hist[luma[i]]++;
+    const target = Math.floor(luma.length * 0.92);
+    let acc = 0;
+    for (let v = 0; v < 256; v++) {
+      acc += hist[v];
+      if (acc >= target) return Math.max(228, Math.min(252, v));
+    }
+    return 245;
+  }
+
+  function buildComponentBounds(pixels, count, gW) {
+    let minX = gW, maxX = 0, minY = 1e9, maxY = 0;
+    for (let i = 0; i < count; i++) {
+      const p = pixels[i];
+      const y = (p / gW) | 0;
+      const x = p - y * gW;
+      if (x < minX) minX = x;
+      if (x > maxX) maxX = x;
+      if (y < minY) minY = y;
+      if (y > maxY) maxY = y;
+    }
+    return { minX, maxX, minY, maxY, bw: maxX - minX + 1, bh: maxY - minY + 1 };
+  }
+
+  // Exact Photoshop-style hole fill: keeps all interior black text pixels as 1,
+  // keeps ALL exterior pixels (concave cutouts, character heads, panel lines) strictly 0.
+  function fillInteriorHoles(compSet, bw, bh) {
+    const pw = bw + 2;
+    const ph = bh + 2;
+    const ext = new Uint8Array(pw * ph);
+    for (let ry = 0; ry < bh; ry++) {
+      const srcOff = ry * bw;
+      const dstOff = (ry + 1) * pw + 1;
+      for (let rx = 0; rx < bw; rx++) {
+        if (compSet[srcOff + rx]) ext[dstOff + rx] = 1;
+      }
+    }
+    const q = new Int32Array(pw * ph);
+    let h = 0, t = 0;
+    ext[0] = 2;
+    q[t++] = 0;
+    while (h < t) {
+      const p = q[h++];
+      const y = (p / pw) | 0;
+      const x = p - y * pw;
+      if (x > 0 && ext[p - 1] === 0) { ext[p - 1] = 2; q[t++] = p - 1; }
+      if (x < pw - 1 && ext[p + 1] === 0) { ext[p + 1] = 2; q[t++] = p + 1; }
+      if (y > 0 && ext[p - pw] === 0) { ext[p - pw] = 2; q[t++] = p - pw; }
+      if (y < ph - 1 && ext[p + pw] === 0) { ext[p + pw] = 2; q[t++] = p + pw; }
+    }
+    const filled = new Uint8Array(bw * bh);
+    let area = 0;
+    for (let ry = 0; ry < bh; ry++) {
+      const dstOff = ry * bw;
+      const srcOff = (ry + 1) * pw + 1;
+      for (let rx = 0; rx < bw; rx++) {
+        if (ext[srcOff + rx] !== 2) {
+          filled[dstOff + rx] = 1;
+          area++;
+        }
+      }
+    }
+    return { filled, area };
+  }
+
+  function erodeMask4(mask, bw, bh, iters) {
+    let cur = mask;
+    for (let it = 0; it < iters; it++) {
+      const next = new Uint8Array(bw * bh);
+      for (let y = 1; y < bh - 1; y++) {
+        const r = y * bw;
+        for (let x = 1; x < bw - 1; x++) {
+          const p = r + x;
+          if (cur[p] && cur[p - 1] && cur[p + 1] && cur[p - bw] && cur[p + bw]) {
+            next[p] = 1;
+          }
+        }
+      }
+      cur = next;
+    }
+    return cur;
+  }
+
+  function computeBorderDarkRatioMask(luma, gW, gH, filledMask, minX, minY, bw, bh) {
+    let checked = 0, dark = 0;
+    for (let ry = 0; ry < bh; ry++) {
+      const rOff = ry * bw;
+      const gy = minY + ry;
+      for (let rx = 0; rx < bw; rx++) {
+        if (!filledMask[rOff + rx]) continue;
+        const isEdge =
+          rx === 0 || rx === bw - 1 || ry === 0 || ry === bh - 1 ||
+          !filledMask[rOff + rx - 1] || !filledMask[rOff + rx + 1] ||
+          !filledMask[rOff + rx - bw] || !filledMask[rOff + rx + bw];
+        if (!isEdge) continue;
+
+        checked++;
+        const gx = minX + rx;
+        let foundDark = false;
+        for (let dy = -2; dy <= 2 && !foundDark; dy++) {
+          const ny = gy + dy;
+          if (ny < 0 || ny >= gH) continue;
+          for (let dx = -2; dx <= 2; dx++) {
+            const nx = gx + dx;
+            if (nx < 0 || nx >= gW) continue;
+            const lrx = nx - minX, lry = ny - minY;
+            if (lrx >= 0 && lrx < bw && lry >= 0 && lry < bh && filledMask[lry * bw + lrx]) continue;
+            if (luma[ny * gW + nx] < 150) { foundDark = true; break; }
+          }
+        }
+        if (foundDark) dark++;
+      }
+    }
+    return dark / Math.max(1, checked);
+  }
+
+  // Chamfer (3,4) distance transform + descending-distance multi-source watershed
+  // Splits double & L-shaped triple bubbles precisely at their narrowest necks
+  // without ever falsely splitting rectangular boxes.
+  function splitWatershedBubbles(filledMask, filledArea, minX, minY, bw, bh) {
+    if (filledArea < 600 || (bw < 34 && bh < 34)) {
+      return [{ minX, minY, bw, bh, mask: filledMask, area: filledArea }];
+    }
+
+    const total = bw * bh;
+    const dist = new Int32Array(total);
+    const INF = 1000000;
+    for (let y = 0; y < bh; y++) {
+      const r = y * bw;
+      for (let x = 0; x < bw; x++) {
+        const p = r + x;
+        if (!filledMask[p]) { dist[p] = 0; continue; }
+        if (x === 0 || x === bw - 1 || y === 0 || y === bh - 1) { dist[p] = 3; continue; }
+        dist[p] = INF;
+      }
+    }
+    // Forward pass
+    for (let y = 1; y < bh; y++) {
+      const r = y * bw;
+      for (let x = 1; x < bw; x++) {
+        const p = r + x;
+        if (dist[p] === 0) continue;
+        let d = dist[p];
+        if (dist[p - 1] + 3 < d) d = dist[p - 1] + 3;
+        if (dist[p - bw] + 3 < d) d = dist[p - bw] + 3;
+        if (dist[p - bw - 1] + 4 < d) d = dist[p - bw - 1] + 4;
+        if (x < bw - 1 && dist[p - bw + 1] + 4 < d) d = dist[p - bw + 1] + 4;
+        dist[p] = d;
+      }
+    }
+    // Backward pass
+    let maxDist = 0;
+    for (let y = bh - 2; y >= 0; y--) {
+      const r = y * bw;
+      for (let x = bw - 2; x >= 0; x--) {
+        const p = r + x;
+        if (dist[p] === 0) continue;
+        let d = dist[p];
+        if (x < bw - 1 && dist[p + 1] + 3 < d) d = dist[p + 1] + 3;
+        if (dist[p + bw] + 3 < d) d = dist[p + bw] + 3;
+        if (x < bw - 1 && dist[p + bw + 1] + 4 < d) d = dist[p + bw + 1] + 4;
+        if (x > 0 && dist[p + bw - 1] + 4 < d) d = dist[p + bw - 1] + 4;
+        dist[p] = d;
+        if (d > maxDist) maxDist = d;
+      }
+    }
+
+    // Find local maxima with radius r = dist/3 >= 11 in 7x7 window
+    const minPeakDist = 33; // 11 * 3
+    if (maxDist < minPeakDist) {
+      return [{ minX, minY, bw, bh, mask: filledMask, area: filledArea }];
+    }
+
+    const rawPeaks = [];
+    for (let y = 3; y < bh - 3; y++) {
+      const r = y * bw;
+      for (let x = 3; x < bw - 3; x++) {
+        const p = r + x;
+        const d = dist[p];
+        if (d < minPeakDist) continue;
+        let isMax = true;
+        for (let dy = -3; dy <= 3 && isMax; dy++) {
+          const nr = (y + dy) * bw;
+          for (let dx = -3; dx <= 3; dx++) {
+            if (dx === 0 && dy === 0) continue;
+            if (dist[nr + x + dx] > d) { isMax = false; break; }
+          }
+        }
+        if (isMax) rawPeaks.push({ x, y, d, r: d / 3 });
+      }
+    }
+    rawPeaks.sort(function (a, b) { return b.d - a.d; });
+
+    // Keep peaks separated by a genuine saddle/neck
+    const kept = [];
+    for (let i = 0; i < rawPeaks.length && kept.length < 5; i++) {
+      const pk = rawPeaks[i];
+      let ok = true;
+      for (let j = 0; j < kept.length; j++) {
+        const kp = kept[j];
+        const dx = pk.x - kp.x, dy = pk.y - kp.y;
+        const euclid = Math.hypot(dx, dy);
+        if (euclid < 0.9 * Math.max(pk.r, kp.r)) { ok = false; break; }
+        const steps = Math.max(2, Math.ceil(euclid));
+        let minLineR = INF;
+        for (let s = 0; s <= steps; s++) {
+          const sx = Math.round(kp.x + (dx * s) / steps);
+          const sy = Math.round(kp.y + (dy * s) / steps);
+          const lr = dist[sy * bw + sx] / 3;
+          if (lr < minLineR) minLineR = lr;
+        }
+        if (minLineR >= 0.56 * Math.min(pk.r, kp.r)) { ok = false; break; }
+      }
+      if (ok) kept.push(pk);
+    }
+
+    if (kept.length < 2) {
+      return [{ minX, minY, bw, bh, mask: filledMask, area: filledArea }];
+    }
+
+    // Descending-distance multi-source watershed using bucket queues
+    const labels = new Uint8Array(total);
+    const buckets = new Array(maxDist + 1);
+    for (let k = 0; k < kept.length; k++) {
+      const pk = kept[k];
+      const p = pk.y * bw + pk.x;
+      labels[p] = k + 1;
+      const d = pk.d;
+      if (!buckets[d]) buckets[d] = [];
+      buckets[d].push(p);
+    }
+
+    for (let d = maxDist; d >= 0; d--) {
+      const bkt = buckets[d];
+      if (!bkt) continue;
+      for (let i = 0; i < bkt.length; i++) {
+        const p = bkt[i];
+        const lab = labels[p];
+        const y = (p / bw) | 0;
+        const x = p - y * bw;
+        if (x > 0 && filledMask[p - 1] && labels[p - 1] === 0) {
+          labels[p - 1] = lab;
+          const nd = dist[p - 1];
+          if (!buckets[nd]) buckets[nd] = [];
+          buckets[nd].push(p - 1);
+        }
+        if (x < bw - 1 && filledMask[p + 1] && labels[p + 1] === 0) {
+          labels[p + 1] = lab;
+          const nd = dist[p + 1];
+          if (!buckets[nd]) buckets[nd] = [];
+          buckets[nd].push(p + 1);
+        }
+        if (y > 0 && filledMask[p - bw] && labels[p - bw] === 0) {
+          labels[p - bw] = lab;
+          const nd = dist[p - bw];
+          if (!buckets[nd]) buckets[nd] = [];
+          buckets[nd].push(p - bw);
+        }
+        if (y < bh - 1 && filledMask[p + bw] && labels[p + bw] === 0) {
+          labels[p + bw] = lab;
+          const nd = dist[p + bw];
+          if (!buckets[nd]) buckets[nd] = [];
+          buckets[nd].push(p + bw);
+        }
+      }
+      buckets[d] = null;
+    }
+
+    // Extract tight sub-masks for each label
+    const results = [];
+    for (let lab = 1; lab <= kept.length; lab++) {
+      let sMinX = bw, sMaxX = -1, sMinY = bh, sMaxY = -1, sArea = 0;
+      for (let y = 0; y < bh; y++) {
+        const r = y * bw;
+        for (let x = 0; x < bw; x++) {
+          if (labels[r + x] === lab) {
+            sArea++;
+            if (x < sMinX) sMinX = x;
+            if (x > sMaxX) sMaxX = x;
+            if (y < sMinY) sMinY = y;
+            if (y > sMaxY) sMaxY = y;
+          }
+        }
+      }
+      if (sArea < 160 || sMaxX < sMinX) continue;
+      const sbw = sMaxX - sMinX + 1;
+      const sbh = sMaxY - sMinY + 1;
+      if (sbw < 15 || sbh < 15) continue;
+      const subMask = new Uint8Array(sbw * sbh);
+      for (let ry = 0; ry < sbh; ry++) {
+        const srcOff = (sMinY + ry) * bw + sMinX;
+        const dstOff = ry * sbw;
+        for (let rx = 0; rx < sbw; rx++) {
+          if (labels[srcOff + rx] === lab) subMask[dstOff + rx] = 1;
+        }
+      }
+      results.push({
+        minX: minX + sMinX,
+        minY: minY + sMinY,
+        bw: sbw,
+        bh: sbh,
+        mask: subMask,
+        area: sArea
+      });
+    }
+    return results.length > 0 ? results : [{ minX, minY, bw, bh, mask: filledMask, area: filledArea }];
+  }
+
+  function buildRowRunsAndCore(mask, minX, minY, bw, bh, maxRows) {
+    const targetRows = Math.min(bh, maxRows || 64);
+    const rowRuns = [];
+    const rowWidths = [];
+    let maxRowW = 0;
+
+    for (let i = 0; i < targetRows; i++) {
+      const r0 = Math.floor((i / targetRows) * bh);
+      const r1 = Math.max(r0, Math.min(bh - 1, Math.floor(((i + 1) / targetRows) * bh) - 1));
+      const runs = [];
+      let inRun = false, runStart = 0, totalW = 0;
+      for (let rx = 0; rx < bw; rx++) {
+        let on = false;
+        for (let ry = r0; ry <= r1; ry++) {
+          if (mask[ry * bw + rx]) { on = true; break; }
+        }
+        if (on && !inRun) {
+          inRun = true;
+          runStart = rx;
+        } else if (!on && inRun) {
+          runs.push([runStart / bw, rx / bw]);
+          totalW += (rx - runStart);
+          inRun = false;
+        }
+      }
+      if (inRun) {
+        runs.push([runStart / bw, 1]);
+        totalW += (bw - runStart);
+      }
+      rowRuns.push(runs);
+      rowWidths.push(totalW);
+      if (totalW > maxRowW) maxRowW = totalW;
+    }
+
+    const minKeepW = maxRowW * 0.28;
+    let cy0 = 0, cy1 = targetRows - 1;
+    while (cy0 < cy1 && rowWidths[cy0] < minKeepW) cy0++;
+    while (cy1 > cy0 && rowWidths[cy1] < minKeepW) cy1--;
+
+    let cx0 = 1, cx1 = 0;
+    for (let ri = cy0; ri <= cy1; ri++) {
+      const runs = rowRuns[ri];
+      for (let j = 0; j < runs.length; j++) {
+        if (runs[j][0] < cx0) cx0 = runs[j][0];
+        if (runs[j][1] > cx1) cx1 = runs[j][1];
+      }
+    }
+    if (cx1 <= cx0) { cx0 = 0; cx1 = 1; }
+    return {
+      rowRuns,
+      coreMinX: minX + Math.floor(cx0 * bw),
+      coreMaxX: minX + Math.ceil(cx1 * bw) - 1,
+      coreMinY: minY + Math.floor((cy0 / targetRows) * bh),
+      coreMaxY: minY + Math.ceil(((cy1 + 1) / targetRows) * bh) - 1
+    };
+  }
+
+  function hasInteriorTextStrokes(luma, gW, erodedMask, minX, minY, bw, bh, paperWhite) {
+    const inkThr = Math.min(115, paperWhite - 110);
+    const whiteThr = paperWhite - 40;
+    const jumpThr = 80;
+
+    let whitePx = 0, darkPx = 0, totalPx = 0;
+    let textRows = 0, textCols = 0;
+
+    // Strictly iterate over erodedMask (contains BOTH white interior AND black text pixels,
+    // NEVER bubble outline or exterior hair/artwork!)
+    for (let ry = 0; ry < bh; ry++) {
+      const rOff = ry * bw;
+      const gy = minY + ry;
+      let rowJumps = 0;
+      let prev = -1;
+      for (let rx = 0; rx < bw; rx++) {
+        if (!erodedMask[rOff + rx]) { prev = -1; continue; }
+        const v = luma[gy * gW + (minX + rx)];
+        totalPx++;
+        if (v >= whiteThr) whitePx++;
+        else if (v <= inkThr) darkPx++;
+        if (prev >= 0 && Math.abs(v - prev) >= jumpThr) rowJumps++;
+        prev = v;
+      }
+      if (rowJumps >= 2) textRows++;
+    }
+
+    if (totalPx < 50) return false;
+
+    for (let rx = 0; rx < bw; rx++) {
+      let colJumps = 0;
+      let prev = -1;
+      for (let ry = 0; ry < bh; ry++) {
+        if (!erodedMask[ry * bw + rx]) { prev = -1; continue; }
+        const v = luma[(minY + ry) * gW + (minX + rx)];
+        if (prev >= 0 && Math.abs(v - prev) >= jumpThr) colJumps++;
+        prev = v;
+      }
+      if (colJumps >= 2) textCols++;
+    }
+
+    const whiteRatio = whitePx / Math.max(1, totalPx);
+    const darkRatio = darkPx / Math.max(1, totalPx);
+
+    if (whiteRatio < 0.42) return false;
+    if (darkRatio < 0.005 || darkRatio > 0.48) return false;
+    if (textRows < 3 && textCols < 3) return false;
+    return true;
+  }
+
+  // Pass 2: Open-edge / margin-connected bubbles & borderless white-bg text
+  // via dark ink glyph extraction + bright paper halo check + Union-Find clustering
+  // + bounded local Magic-Wand fill.
+  function detectOpenEdgeTextBubbles(luma, whiteMask, claimedMask, gW, gH, invScale, width, height, paperWhite, existing) {
+    const total = gW * gH;
+    const inkThr = Math.min(125, paperWhite - 105);
+    const topMargin = Math.floor(gH * 0.035);
+    const botMargin = Math.ceil(gH * 0.945);
+    const vis = new Uint8Array(total);
+    const q = new Int32Array(total);
+    const glyphs = [];
+
+    for (let sy = topMargin; sy < botMargin; sy++) {
+      const rOff = sy * gW;
+      for (let sx = 1; sx < gW - 1; sx++) {
+        const sp = rOff + sx;
+        if (claimedMask[sp] || vis[sp] || luma[sp] > inkThr) continue;
+        let h = 0, t = 0;
+        vis[sp] = 1;
+        q[t++] = sp;
+        let gx0 = sx, gx1 = sx, gy0 = sy, gy1 = sy;
+        let hitClaimed = false;
+
+        while (h < t) {
+          const p = q[h++];
+          const y = (p / gW) | 0;
+          const x = p - y * gW;
+          if (x < gx0) gx0 = x;
+          if (x > gx1) gx1 = x;
+          if (y < gy0) gy0 = y;
+          if (y > gy1) gy1 = y;
+          if (claimedMask[p]) hitClaimed = true;
+          if (t > 450) { hitClaimed = true; continue; }
+
+          if (x > 0 && !vis[p - 1] && luma[p - 1] <= inkThr) { vis[p - 1] = 1; q[t++] = p - 1; }
+          if (x < gW - 1 && !vis[p + 1] && luma[p + 1] <= inkThr) { vis[p + 1] = 1; q[t++] = p + 1; }
+          if (y > 0 && !vis[p - gW] && luma[p - gW] <= inkThr) { vis[p - gW] = 1; q[t++] = p - gW; }
+          if (y < gH - 1 && !vis[p + gW] && luma[p + gW] <= inkThr) { vis[p + gW] = 1; q[t++] = p + gW; }
+        }
+
+        if (hitClaimed) continue;
+        const gw = gx1 - gx0 + 1;
+        const gh = gy1 - gy0 + 1;
+        if (gw < 2 || gw > 26 || gh < 4 || gh > 26 || t < 5) continue;
+        if (gw / gh > 3.6 || gh / gw > 5.0) continue;
+
+        // Clean bright paper halo check (rejects faces, hair, screentone, panel art!)
+        const rx0 = Math.max(0, gx0 - 2), rx1 = Math.min(gW - 1, gx1 + 2);
+        const ry0 = Math.max(0, gy0 - 2), ry1 = Math.min(gH - 1, gy1 + 2);
+        let ringWhite = 0, ringTot = 0;
+        for (let x = rx0; x <= rx1; x++) {
+          ringTot += 2;
+          if (luma[ry0 * gW + x] >= 210) ringWhite++;
+          if (luma[ry1 * gW + x] >= 210) ringWhite++;
+        }
+        for (let y = ry0 + 1; y < ry1; y++) {
+          ringTot += 2;
+          if (luma[y * gW + rx0] >= 210) ringWhite++;
+          if (luma[y * gW + rx1] >= 210) ringWhite++;
+        }
+        if (ringWhite / Math.max(1, ringTot) < 0.52) continue;
+
+        glyphs.push({ x0: gx0, y0: gy0, x1: gx1, y1: gy1, w: gw, h: gh });
+      }
+    }
+
+    if (glyphs.length < 3) return [];
+
+    // Union-Find clustering
+    const parent = new Int32Array(glyphs.length);
+    for (let i = 0; i < glyphs.length; i++) parent[i] = i;
+    function find(x) {
+      while (parent[x] !== x) { parent[x] = parent[parent[x]]; x = parent[x]; }
+      return x;
+    }
+    function union(a, b) {
+      const ra = find(a), rb = find(b);
+      if (ra !== rb) parent[rb] = ra;
+    }
+
+    for (let i = 0; i < glyphs.length; i++) {
+      const a = glyphs[i];
+      for (let j = i + 1; j < glyphs.length; j++) {
+        const b = glyphs[j];
+        const minH = Math.min(a.h, b.h), maxH = Math.max(a.h, b.h);
+        if (maxH > minH * 2.3) continue;
+        const avgH = (a.h + b.h) * 0.5;
+        const hGap = Math.max(0, Math.max(a.x0, b.x0) - Math.min(a.x1, b.x1));
+        const vGap = Math.max(0, Math.max(a.y0, b.y0) - Math.min(a.y1, b.y1));
+
+        const sameLine = vGap <= avgH * 0.45 && hGap <= avgH * 1.65;
+        const stacked = hGap <= avgH * 1.2 && vGap <= avgH * 1.35;
+        if (sameLine || stacked) union(i, j);
+      }
+    }
+
+    const clusters = new Map();
+    for (let i = 0; i < glyphs.length; i++) {
+      const r = find(i);
+      let c = clusters.get(r);
+      if (!c) { c = { count: 0, x0: 1e9, y0: 1e9, x1: -1, y1: -1 }; clusters.set(r, c); }
+      const g = glyphs[i];
+      c.count++;
+      if (g.x0 < c.x0) c.x0 = g.x0;
+      if (g.y0 < c.y0) c.y0 = g.y0;
+      if (g.x1 > c.x1) c.x1 = g.x1;
+      if (g.y1 > c.y1) c.y1 = g.y1;
+    }
+
+    const results = [];
+    for (const c of clusters.values()) {
+      const cw = c.x1 - c.x0 + 1;
+      const ch = c.y1 - c.y0 + 1;
+      if (c.count < 4 && !(c.count >= 3 && cw >= 18)) continue;
+      if (cw > gW * 0.72 || ch > gH * 0.55) continue;
+
+      const fx0 = Math.floor(c.x0 * invScale);
+      const fy0 = Math.floor(c.y0 * invScale);
+      const fx1 = Math.ceil((c.x1 + 1) * invScale);
+      const fy1 = Math.ceil((c.y1 + 1) * invScale);
+      const fArea = Math.max(1, (fx1 - fx0) * (fy1 - fy0));
+      let dup = false;
+      for (let i = 0; i < existing.length; i++) {
+        const e = existing[i];
+        const ix0 = Math.max(fx0, e.x0), iy0 = Math.max(fy0, e.y0);
+        const ix1 = Math.min(fx1, e.x1), iy1 = Math.min(fy1, e.y1);
+        if (ix1 > ix0 && iy1 > iy0 && ((ix1 - ix0) * (iy1 - iy0)) / fArea > 0.55) {
+          dup = true; break;
+        }
+      }
+      if (dup) continue;
+
+      // Bounded local Magic-Wand fill around the cluster bbox
+      const pad = 22;
+      const bx0 = Math.max(0, c.x0 - pad);
+      const by0 = Math.max(0, c.y0 - pad);
+      const bx1 = Math.min(gW - 1, c.x1 + pad);
+      const by1 = Math.min(gH - 1, c.y1 + pad);
+      const bw = bx1 - bx0 + 1;
+      const bh = by1 - by0 + 1;
+
+      const localMask = new Uint8Array(bw * bh);
+      const lq = new Int32Array(bw * bh);
+      let lh = 0, lt = 0;
+      for (let y = c.y0; y <= c.y1; y++) {
+        for (let x = c.x0; x <= c.x1; x++) {
+          const gp = y * gW + x;
+          const lp = (y - by0) * bw + (x - bx0);
+          if (whiteMask[gp] && !localMask[lp] && !claimedMask[gp]) {
+            localMask[lp] = 1;
+            lq[lt++] = lp;
+          }
+        }
+      }
+      while (lh < lt) {
+        const lp = lq[lh++];
+        const ly = (lp / bw) | 0;
+        const lx = lp - ly * bw;
+        const gx = bx0 + lx, gy = by0 + ly;
+        if (lx > 0 && !localMask[lp - 1] && whiteMask[gy * gW + gx - 1] && !claimedMask[gy * gW + gx - 1]) {
+          localMask[lp - 1] = 1; lq[lt++] = lp - 1;
+        }
+        if (lx < bw - 1 && !localMask[lp + 1] && whiteMask[gy * gW + gx + 1] && !claimedMask[gy * gW + gx + 1]) {
+          localMask[lp + 1] = 1; lq[lt++] = lp + 1;
+        }
+        if (ly > 0 && !localMask[lp - bw] && whiteMask[(gy - 1) * gW + gx] && !claimedMask[(gy - 1) * gW + gx]) {
+          localMask[lp - bw] = 1; lq[lt++] = lp - bw;
+        }
+        if (ly < bh - 1 && !localMask[lp + bw] && whiteMask[(gy + 1) * gW + gx] && !claimedMask[(gy + 1) * gW + gx]) {
+          localMask[lp + bw] = 1; lq[lt++] = lp + bw;
+        }
+      }
+
+      const tx0 = Math.max(0, c.x0 - 4);
+      const ty0 = Math.max(0, c.y0 - 4);
+      const tx1 = Math.min(gW - 1, c.x1 + 4);
+      const ty1 = Math.min(gH - 1, c.y1 + 4);
+      let rowRuns = null;
+      let core = { coreMinX: tx0, coreMaxX: tx1, coreMinY: ty0, coreMaxY: ty1 };
+      let outX0 = tx0, outY0 = ty0, outX1 = tx1, outY1 = ty1;
+
+      if (lt >= 120) {
+        const { filled } = fillInteriorHoles(localMask, bw, bh);
+        const eroded = erodeMask4(filled, bw, bh, 1);
+        // Clip to tight cluster margin so open-edge background doesn't expand infinitely
+        const clipX0 = Math.max(0, c.x0 - 10) - bx0;
+        const clipY0 = Math.max(0, c.y0 - 10) - by0;
+        const clipX1 = Math.min(gW - 1, c.x1 + 10) - bx0;
+        const clipY1 = Math.min(gH - 1, c.y1 + 10) - by0;
+        const cwC = clipX1 - clipX0 + 1;
+        const chC = clipY1 - clipY0 + 1;
+        const clipped = new Uint8Array(cwC * chC);
+        let cArea = 0;
+        for (let ry = 0; ry < chC; ry++) {
+          for (let rx = 0; rx < cwC; rx++) {
+            if (eroded[(clipY0 + ry) * bw + (clipX0 + rx)]) {
+              clipped[ry * cwC + rx] = 1;
+              cArea++;
+            }
+          }
+        }
+        if (cArea >= 80 && hasInteriorTextStrokes(luma, gW, clipped, bx0 + clipX0, by0 + clipY0, cwC, chC, paperWhite)) {
+          outX0 = bx0 + clipX0; outY0 = by0 + clipY0;
+          outX1 = bx0 + clipX1; outY1 = by0 + clipY1;
+          const resRR = buildRowRunsAndCore(clipped, outX0, outY0, cwC, chC, 64);
+          rowRuns = resRR.rowRuns;
+          core = resRR;
+        }
+      }
+
+      results.push({
+        x0: Math.max(0, Math.floor(outX0 * invScale)),
+        y0: Math.max(0, Math.floor(outY0 * invScale)),
+        x1: Math.min(width, Math.ceil((outX1 + 1) * invScale)),
+        y1: Math.min(height, Math.ceil((outY1 + 1) * invScale)),
+        coreX0: Math.max(0, Math.floor(core.coreMinX * invScale)),
+        coreY0: Math.max(0, Math.floor(core.coreMinY * invScale)),
+        coreX1: Math.min(width, Math.ceil((core.coreMaxX + 1) * invScale)),
+        coreY1: Math.min(height, Math.ceil((core.coreMaxY + 1) * invScale)),
+        rowRuns: rowRuns,
+        isFloating: true
+      });
+    }
+
+    return results;
+  }
+
+  // =========================================================================
+  // 1B. V6 TEXT-FIRST DETECTION, WALL-AWARE GROUPING & TEXT-SEEDED MAGIC-WAND
+  // =========================================================================
+  function buildClosedBubbleMap(ctx, width, height) {
+    const maxGrid = 760;
+    const gScale = Math.min(1, maxGrid / Math.max(width, height));
+    const gW = Math.max(32, Math.round(width * gScale));
+    const gH = Math.max(32, Math.round(height * gScale));
+
+    const gCanvas = document.createElement('canvas');
+    gCanvas.width = gW;
+    gCanvas.height = gH;
+    const gCtx = gCanvas.getContext('2d', { willReadFrequently: true });
+    gCtx.drawImage(ctx.canvas, 0, 0, gW, gH);
+    const rgba = gCtx.getImageData(0, 0, gW, gH).data;
+    gCanvas.width = 0;
+    gCanvas.height = 0;
+
+    const total = gW * gH;
+    const luma = new Uint8Array(total);
+    for (let i = 0, p = 0; p < total; i += 4, p++) {
+      luma[p] = (rgba[i] * 77 + rgba[i + 1] * 150 + rgba[i + 2] * 29) >> 8;
+    }
+
+    const paperWhite = estimatePaperWhite(luma);
+    const whiteThr = Math.min(220, paperWhite - 24);
+    const nbThr = whiteThr - 12;
+
+    const whiteMask = new Uint8Array(total);
+    for (let y = 1; y < gH - 1; y++) {
+      const row = y * gW;
+      for (let x = 1; x < gW - 1; x++) {
+        const p = row + x;
+        if (luma[p] >= whiteThr) {
+          let nb = 0;
+          if (luma[p - 1] >= nbThr) nb++;
+          if (luma[p + 1] >= nbThr) nb++;
+          if (luma[p - gW] >= nbThr) nb++;
+          if (luma[p + gW] >= nbThr) nb++;
+          if (nb >= 2) whiteMask[p] = 1;
+        }
+      }
+    }
+
+    const visited = new Uint8Array(total);
+    const queue = new Int32Array(total);
+    const bubbleIdGrid = new Int16Array(total);
+    bubbleIdGrid.fill(-1);
+    const bubbles = [];
+
+    for (let startY = 1; startY < gH - 1; startY++) {
+      for (let startX = 1; startX < gW - 1; startX++) {
+        const startP = startY * gW + startX;
+        if (!whiteMask[startP] || visited[startP]) continue;
+
+        let head = 0, tail = 0;
+        queue[tail++] = startP;
+        visited[startP] = 1;
+        while (head < tail) {
+          const p = queue[head++];
+          const y = (p / gW) | 0;
+          const x = p - y * gW;
+          if (x > 0 && whiteMask[p - 1] && !visited[p - 1]) { visited[p - 1] = 1; queue[tail++] = p - 1; }
+          if (x < gW - 1 && whiteMask[p + 1] && !visited[p + 1]) { visited[p + 1] = 1; queue[tail++] = p + 1; }
+          if (y > 0 && whiteMask[p - gW] && !visited[p - gW]) { visited[p - gW] = 1; queue[tail++] = p - gW; }
+          if (y < gH - 1 && whiteMask[p + gW] && !visited[p + gW]) { visited[p + gW] = 1; queue[tail++] = p + gW; }
+        }
+
+        if (tail < 180) continue;
+
+        const b = buildComponentBounds(queue, tail, gW);
+        let borderTouches = 0;
+        if (b.minX <= 2) borderTouches++;
+        if (b.maxX >= gW - 3) borderTouches++;
+        if (b.minY <= 2) borderTouches++;
+        if (b.maxY >= gH - 3) borderTouches++;
+        if (borderTouches >= 2 || b.bw > gW * 0.85 || b.bh > gH * 0.78) continue;
+
+        const compSet = new Uint8Array(b.bw * b.bh);
+        for (let i = 0; i < tail; i++) {
+          const p = queue[i];
+          const y = (p / gW) | 0;
+          const x = p - y * gW;
+          compSet[(y - b.minY) * b.bw + (x - b.minX)] = 1;
+        }
+
+        const { filled, area: filledArea } = fillInteriorHoles(compSet, b.bw, b.bh);
+        const borderDarkRatio = computeBorderDarkRatioMask(luma, gW, gH, filled, b.minX, b.minY, b.bw, b.bh);
+        const id = bubbles.length;
+
+        for (let ry = 0; ry < b.bh; ry++) {
+          const gOff = (b.minY + ry) * gW + b.minX;
+          const mOff = ry * b.bw;
+          for (let rx = 0; rx < b.bw; rx++) {
+            if (filled[mOff + rx]) bubbleIdGrid[gOff + rx] = id;
+          }
+        }
+
+        bubbles.push({
+          id,
+          minX: b.minX, minY: b.minY, bw: b.bw, bh: b.bh,
+          mask: filled,
+          area: filledArea,
+          fillRatio: filledArea / Math.max(1, b.bw * b.bh),
+          borderDarkRatio
+        });
+      }
+    }
+
+    return { luma, whiteMask, paperWhite, gW, gH, gScale, invScale: 1 / gScale, bubbles, bubbleIdGrid };
+  }
+
+  function hasBlackWallHoriz(map, x0, x1, y0, y1) {
+    const gx0 = Math.max(0, Math.floor(x0 * map.gScale));
+    const gx1 = Math.min(map.gW - 1, Math.ceil(x1 * map.gScale));
+    if (gx1 <= gx0 + 1) return false;
+    const ys = [
+      Math.max(0, Math.min(map.gH - 1, Math.round((y0 + (y1 - y0) * 0.25) * map.gScale))),
+      Math.max(0, Math.min(map.gH - 1, Math.round((y0 + (y1 - y0) * 0.50) * map.gScale))),
+      Math.max(0, Math.min(map.gH - 1, Math.round((y0 + (y1 - y0) * 0.75) * map.gScale)))
+    ];
+    let hitCount = 0;
+    const hitXs = [];
+    for (let s = 0; s < ys.length; s++) {
+      const rOff = ys[s] * map.gW;
+      let darkX = -1;
+      for (let x = gx0 + 1; x < gx1; x++) {
+        if (map.luma[rOff + x] <= 140) { darkX = x; break; }
+      }
+      if (darkX >= 0) { hitCount++; hitXs.push(darkX); }
+    }
+    if (hitCount < 2) return false;
+    const span = Math.max(...hitXs) - Math.min(...hitXs);
+    return span <= Math.max(10, (gx1 - gx0) * 0.45);
+  }
+
+  function hasBlackWallVert(map, x0, x1, y0, y1) {
+    const gy0 = Math.max(0, Math.floor(y0 * map.gScale));
+    const gy1 = Math.min(map.gH - 1, Math.ceil(y1 * map.gScale));
+    if (gy1 <= gy0 + 1) return false;
+    const xs = [
+      Math.max(0, Math.min(map.gW - 1, Math.round((x0 + (x1 - x0) * 0.25) * map.gScale))),
+      Math.max(0, Math.min(map.gW - 1, Math.round((x0 + (x1 - x0) * 0.50) * map.gScale))),
+      Math.max(0, Math.min(map.gW - 1, Math.round((x0 + (x1 - x0) * 0.75) * map.gScale)))
+    ];
+    let hitCount = 0;
+    const hitYs = [];
+    for (let s = 0; s < xs.length; s++) {
+      const x = xs[s];
+      let darkY = -1;
+      for (let y = gy0 + 1; y < gy1; y++) {
+        if (map.luma[y * map.gW + x] <= 140) { darkY = y; break; }
+      }
+      if (darkY >= 0) { hitCount++; hitYs.push(darkY); }
+    }
+    if (hitCount < 2) return false;
+    const span = Math.max(...hitYs) - Math.min(...hitYs);
+    return span <= Math.max(10, (gy1 - gy0) * 0.45);
+  }
+
+  function wordBgBrightRatio(map, x0, y0, x1, y1) {
+    const gx0 = Math.max(0, Math.floor(x0 * map.gScale) - 2);
+    const gy0 = Math.max(0, Math.floor(y0 * map.gScale) - 2);
+    const gx1 = Math.min(map.gW - 1, Math.ceil(x1 * map.gScale) + 2);
+    const gy1 = Math.min(map.gH - 1, Math.ceil(y1 * map.gScale) + 2);
+    const thr = map.paperWhite - 50;
+    let bright = 0, tot = 0;
+    for (let y = gy0; y <= gy1; y++) {
+      const rOff = y * map.gW;
+      for (let x = gx0; x <= gx1; x++) {
+        tot++;
+        if (map.luma[rOff + x] >= thr) bright++;
+      }
+    }
+    return bright / Math.max(1, tot);
+  }
+
+  function majorityBubbleId(map, x0, y0, x1, y1) {
+    const counts = new Map();
+    const xs = [x0 + (x1 - x0) * 0.25, (x0 + x1) * 0.5, x0 + (x1 - x0) * 0.75];
+    const ys = [y0 + (y1 - y0) * 0.5];
+    for (let yi = 0; yi < ys.length; yi++) {
+      const gy = Math.max(0, Math.min(map.gH - 1, Math.round(ys[yi] * map.gScale)));
+      for (let xi = 0; xi < xs.length; xi++) {
+        const gx = Math.max(0, Math.min(map.gW - 1, Math.round(xs[xi] * map.gScale)));
+        const id = map.bubbleIdGrid[gy * map.gW + gx];
+        if (id >= 0) counts.set(id, (counts.get(id) || 0) + 1);
+      }
+    }
+    let bestId = -1, bestCnt = 0;
+    for (const [k, v] of counts.entries()) {
+      if (v > bestCnt) { bestCnt = v; bestId = k; }
+    }
+    return bestId;
+  }
+
+  async function detectPageWordsTesseract(srcCtx, width, height, map, worker, srcLangHint) {
+    const fullClean = document.createElement('canvas');
+    fullClean.width = width;
+    fullClean.height = height;
+    const fCtx = fullClean.getContext('2d', { willReadFrequently: true });
+    try {
+      fCtx.drawImage(srcCtx.canvas, 0, 0);
+      // Gentle bleed-through whitening so scan noise vanishes before sparse text detection
+      const imgD = fCtx.getImageData(0, 0, width, height);
+      const d = imgD.data;
+      const whiteCut = Math.max(170, Math.min(206, map.paperWhite - 36));
+      const blackCut = 85;
+      const invRange = 255 / Math.max(1, whiteCut - blackCut);
+      for (let i = 0; i < d.length; i += 4) {
+        const l = (d[i] * 77 + d[i + 1] * 150 + d[i + 2] * 29) >> 8;
+        let v;
+        if (l >= whiteCut) v = 255;
+        else if (l <= blackCut) v = 0;
+        else v = Math.round((l - blackCut) * invRange);
+        d[i] = v; d[i + 1] = v; d[i + 2] = v; d[i + 3] = 255;
+      }
+      fCtx.putImageData(imgD, 0, 0);
+
+      await worker.setParameters({ tessedit_pageseg_mode: '11' });
+      const res = await worker.recognize(fullClean, {}, { blocks: true, text: true });
+      const rawWords = extractValidWords((res && res.data) || {}, srcLangHint);
+
+      const kept = [];
+      for (let i = 0; i < rawWords.length; i++) {
+        const w = rawWords[i];
+        const x0 = w.bbox.x0, y0 = w.bbox.y0, x1 = w.bbox.x1, y1 = w.bbox.y1;
+        const ww = x1 - x0, wh = y1 - y0;
+        if (wh < 7 || wh > height * 0.048 || ww < 4 || ww > width * 0.35) continue;
+        if (y1 < height * 0.025 || y0 > height * 0.96) continue;
+        if (wordBgBrightRatio(map, x0, y0, x1, y1) < 0.32) continue;
+
+        const txt = (w.text || '').trim();
+        const alpha = txt.replace(/[^A-Za-z]/g, '');
+        if (!alpha && !/^[0-9]+[\).]?$/.test(txt) && !/^[!?.…,;:'"()-]+$/.test(txt)) continue;
+        if (alpha.length <= 2 && (w.confidence ?? 0) < 42 && !VALID_SHORT_WORDS.has(alpha.toLowerCase())) continue;
+
+        kept.push({
+          text: txt,
+          confidence: w.confidence ?? 60,
+          bbox: { x0, y0, x1, y1 },
+          x0, y0, x1, y1, w: ww, h: wh,
+          cx: (x0 + x1) * 0.5, cy: (y0 + y1) * 0.5,
+          bubbleId: majorityBubbleId(map, x0, y0, x1, y1)
+        });
+      }
+      return kept;
+    } finally {
+      fullClean.width = 0;
+      fullClean.height = 0;
+    }
+  }
+
+  function groupWordsIntoParagraphs(words, map, width, height) {
+    const paragraphs = [];
+
+    if (words.length > 0) {
+      // Step A: Union-Find words into lines
+      const wp = new Int32Array(words.length);
+      for (let i = 0; i < words.length; i++) wp[i] = i;
+      const wFind = (x) => { while (wp[x] !== x) { wp[x] = wp[wp[x]]; x = wp[x]; } return x; };
+      const wUnion = (a, b) => { const ra = wFind(a), rb = wFind(b); if (ra !== rb) wp[rb] = ra; };
+
+      for (let i = 0; i < words.length; i++) {
+        const a = words[i];
+        for (let j = i + 1; j < words.length; j++) {
+          const b = words[j];
+          const minH = Math.min(a.h, b.h), maxH = Math.max(a.h, b.h);
+          if (maxH > minH * 2.0) continue;
+          const vOverlap = Math.min(a.y1, b.y1) - Math.max(a.y0, b.y0);
+          const sameRow = (vOverlap >= 0.42 * minH) || (Math.abs(a.cy - b.cy) <= 0.45 * minH);
+          if (!sameRow) continue;
+          const left = a.x0 <= b.x0 ? a : b;
+          const right = a.x0 <= b.x0 ? b : a;
+          const hGap = right.x0 - left.x1;
+          if (hGap < -0.5 * minH || hGap > 2.2 * maxH) continue;
+          const sameClosedBubble = (a.bubbleId >= 0 && a.bubbleId === b.bubbleId);
+          if (!sameClosedBubble && hGap > 2 && hasBlackWallHoriz(map, left.x1, right.x0, Math.min(left.y0, right.y0), Math.max(left.y1, right.y1))) continue;
+          if (a.bubbleId >= 0 && b.bubbleId >= 0 && a.bubbleId !== b.bubbleId) continue;
+          wUnion(i, j);
+        }
+      }
+
+      const lineMap = new Map();
+      for (let i = 0; i < words.length; i++) {
+        const r = wFind(i);
+        let ln = lineMap.get(r);
+        if (!ln) { ln = { words: [], x0: 1e9, y0: 1e9, x1: -1, y1: -1 }; lineMap.set(r, ln); }
+        const w = words[i];
+        ln.words.push(w);
+        if (w.x0 < ln.x0) ln.x0 = w.x0;
+        if (w.y0 < ln.y0) ln.y0 = w.y0;
+        if (w.x1 > ln.x1) ln.x1 = w.x1;
+        if (w.y1 > ln.y1) ln.y1 = w.y1;
+      }
+
+      const lines = Array.from(lineMap.values()).map((ln) => {
+        ln.words.sort((a, b) => a.x0 - b.x0);
+        const hSum = ln.words.reduce((s, w) => s + w.h, 0);
+        ln.h = hSum / ln.words.length;
+        ln.w = ln.x1 - ln.x0;
+        ln.cx = (ln.x0 + ln.x1) * 0.5;
+        ln.cy = (ln.y0 + ln.y1) * 0.5;
+        const bCounts = new Map();
+        for (const w of ln.words) {
+          if (w.bubbleId >= 0) bCounts.set(w.bubbleId, (bCounts.get(w.bubbleId) || 0) + 1);
+        }
+        let bid = -1, bc = 0;
+        for (const [k, v] of bCounts.entries()) if (v > bc) { bc = v; bid = k; }
+        ln.bubbleId = bid;
+        return ln;
+      }).sort((a, b) => a.cy - b.cy);
+
+      // Step B: Union-Find lines into speech-bubble paragraphs
+      const lp = new Int32Array(lines.length);
+      for (let i = 0; i < lines.length; i++) lp[i] = i;
+      const lFind = (x) => { while (lp[x] !== x) { lp[x] = lp[lp[x]]; x = lp[x]; } return x; };
+      const lUnion = (a, b) => { const ra = lFind(a), rb = lFind(b); if (ra !== rb) lp[rb] = ra; };
+
+      for (let i = 0; i < lines.length; i++) {
+        const l1 = lines[i];
+        for (let j = i + 1; j < lines.length; j++) {
+          const l2 = lines[j];
+          if (l1.bubbleId >= 0 && l2.bubbleId >= 0 && l1.bubbleId !== l2.bubbleId) continue;
+          const minH = Math.min(l1.h, l2.h), maxH = Math.max(l1.h, l2.h);
+          if (maxH > minH * 2.1) continue;
+          const avgH = (l1.h + l2.h) * 0.5;
+
+          const xOverlap = Math.min(l1.x1, l2.x1) - Math.max(l1.x0, l2.x0);
+          if (xOverlap < -0.35 * avgH) continue;
+
+          const vGap = l2.y0 - l1.y1;
+          const sameClosedBubble = (l1.bubbleId >= 0 && l1.bubbleId === l2.bubbleId);
+          let maxVGap = sameClosedBubble ? (1.05 * avgH) : (0.92 * avgH);
+          if (sameClosedBubble) {
+            const host = map.bubbles[l1.bubbleId];
+            if (host && host.fillRatio > 0.78) maxVGap = 1.8 * avgH;
+          } else if ((l1.bubbleId < 0 || l2.bubbleId < 0) && xOverlap >= 0 &&
+                     Math.abs(l1.cx - l2.cx) <= 0.65 * Math.min(l1.w, l2.w)) {
+            // Open-edge same-column lines (e.g. "THIS LESSON IS GETTING" + "A BIT WEIRD...")
+            maxVGap = 1.65 * avgH;
+          }
+          if (vGap < -0.35 * avgH || vGap > maxVGap) continue;
+
+          const ox0 = Math.max(l1.x0, l2.x0), ox1 = Math.min(l1.x1, l2.x1);
+          if (!sameClosedBubble && vGap > 2 && ox1 > ox0 && hasBlackWallVert(map, ox0, ox1, l1.y1, l2.y0)) continue;
+
+          lUnion(i, j);
+        }
+      }
+
+      const paraMap = new Map();
+      for (let i = 0; i < lines.length; i++) {
+        const r = lFind(i);
+        let p = paraMap.get(r);
+        if (!p) { p = { lines: [], words: [], x0: 1e9, y0: 1e9, x1: -1, y1: -1 }; paraMap.set(r, p); }
+        const ln = lines[i];
+        p.lines.push(ln);
+        for (const w of ln.words) p.words.push(w);
+        if (ln.x0 < p.x0) p.x0 = ln.x0;
+        if (ln.y0 < p.y0) p.y0 = ln.y0;
+        if (ln.x1 > p.x1) p.x1 = ln.x1;
+        if (ln.y1 > p.y1) p.y1 = ln.y1;
+      }
+
+      for (const p of paraMap.values()) {
+        p.lines.sort((a, b) => a.cy - b.cy);
+        const sortedWords = [];
+        for (const ln of p.lines) for (const w of ln.words) sortedWords.push(w);
+        p.words = sortedWords;
+
+        const bCounts = new Map();
+        for (const w of p.words) if (w.bubbleId >= 0) bCounts.set(w.bubbleId, (bCounts.get(w.bubbleId) || 0) + 1);
+        let bid = -1, bc = 0;
+        for (const [k, v] of bCounts.entries()) if (v > bc) { bc = v; bid = k; }
+        p.bubbleId = bid;
+
+        // Quick pre-filter: drop isolated page-number/footer noise and single-letter non-bubble specks
+        const txt = p.words.map((w) => w.text).join(' ').trim();
+        const cleanAlpha = txt.replace(/[^A-Za-z]/g, '');
+        if (cleanAlpha.length < 2) continue;
+        if (p.y0 > height * 0.90 && /^\s*(\d+\s*)?(chapter|page|ch\.?)\s*\d*\s*$/i.test(txt)) continue;
+        const avgConf = p.words.reduce((s, w) => s + (w.confidence ?? 50), 0) / p.words.length;
+        if (p.words.length === 1 && cleanAlpha.length <= 3 && avgConf < 55 && !VALID_SHORT_WORDS.has(cleanAlpha.toLowerCase())) continue;
+
+        p.fromSafetyNet = false;
+        paragraphs.push(p);
+      }
+    }
+
+    // Step C: Closed-Bubble Safety Net (catches any isolated bubble like "OOF!", "GRRRR...", "AHA!" missed by PSM 11)
+    for (let bi = 0; bi < map.bubbles.length; bi++) {
+      const b = map.bubbles[bi];
+      if (b.area < 160 || b.bw < 15 || b.bh < 15) continue;
+      const minFill = b.borderDarkRatio >= 0.42 ? 0.16 : 0.34;
+      if (b.fillRatio < minFill) continue;
+
+      const bx0 = b.minX * map.invScale, by0 = b.minY * map.invScale;
+      const bx1 = (b.minX + b.bw) * map.invScale, by1 = (b.minY + b.bh) * map.invScale;
+      const bArea = Math.max(1, (bx1 - bx0) * (by1 - by0));
+
+      let covered = false;
+      for (let pi = 0; pi < paragraphs.length; pi++) {
+        const p = paragraphs[pi];
+        if (p.bubbleId === b.id) { covered = true; break; }
+        const ix0 = Math.max(bx0, p.x0), iy0 = Math.max(by0, p.y0);
+        const ix1 = Math.min(bx1, p.x1), iy1 = Math.min(by1, p.y1);
+        if (ix1 > ix0 && iy1 > iy0 && ((ix1 - ix0) * (iy1 - iy0)) / bArea >= 0.25) {
+          covered = true; break;
+        }
+      }
+      if (covered) continue;
+
+      const eroded = erodeMask4(b.mask, b.bw, b.bh, 2);
+      if (!hasInteriorTextStrokes(map.luma, map.gW, eroded, b.minX, b.minY, b.bw, b.bh, map.paperWhite)) continue;
+
+      paragraphs.push({
+        words: [],
+        lines: [],
+        x0: bx0, y0: by0, x1: bx1, y1: by1,
+        bubbleId: b.id,
+        fromSafetyNet: true
+      });
+    }
+
+    return paragraphs;
+  }
+
+  function snapBubbleMasksToParagraphs(paragraphs, map, width, height) {
+    const candidates = [];
+    const byBubble = new Map();
+    const openParas = [];
+
+    for (let i = 0; i < paragraphs.length; i++) {
+      const p = paragraphs[i];
+      if (p.bubbleId >= 0 && map.bubbles[p.bubbleId]) {
+        if (!byBubble.has(p.bubbleId)) byBubble.set(p.bubbleId, []);
+        byBubble.get(p.bubbleId).push(p);
+      } else {
+        openParas.push(p);
+      }
+    }
+
+    function computeChamferDist(mask, bw, bh) {
+      const total = bw * bh;
+      const dist = new Int32Array(total);
+      const INF = 1000000;
+      for (let y = 0; y < bh; y++) {
+        const r = y * bw;
+        for (let x = 0; x < bw; x++) {
+          const p = r + x;
+          if (!mask[p]) { dist[p] = 0; continue; }
+          if (x === 0 || x === bw - 1 || y === 0 || y === bh - 1) { dist[p] = 3; continue; }
+          dist[p] = INF;
+        }
+      }
+      for (let y = 1; y < bh; y++) {
+        const r = y * bw;
+        for (let x = 1; x < bw; x++) {
+          const p = r + x;
+          if (!dist[p]) continue;
+          let d = dist[p];
+          if (dist[p - 1] + 3 < d) d = dist[p - 1] + 3;
+          if (dist[p - bw] + 3 < d) d = dist[p - bw] + 3;
+          if (dist[p - bw - 1] + 4 < d) d = dist[p - bw - 1] + 4;
+          if (x < bw - 1 && dist[p - bw + 1] + 4 < d) d = dist[p - bw + 1] + 4;
+          dist[p] = d;
+        }
+      }
+      for (let y = bh - 2; y >= 0; y--) {
+        const r = y * bw;
+        for (let x = bw - 2; x >= 0; x--) {
+          const p = r + x;
+          if (!dist[p]) continue;
+          let d = dist[p];
+          if (x < bw - 1 && dist[p + 1] + 3 < d) d = dist[p + 1] + 3;
+          if (dist[p + bw] + 3 < d) d = dist[p + bw] + 3;
+          if (x < bw - 1 && dist[p + bw + 1] + 4 < d) d = dist[p + bw + 1] + 4;
+          if (x > 0 && dist[p + bw - 1] + 4 < d) d = dist[p + bw - 1] + 4;
+          dist[p] = d;
+        }
+      }
+      return dist;
+    }
+
+    function mergeFalseSplitsInBubble(B, group) {
+      if (group.length < 2) return group;
+      const dist = computeChamferDist(B.mask, B.bw, B.bh);
+      const uf = new Int32Array(group.length);
+      for (let i = 0; i < group.length; i++) uf[i] = i;
+      const find = (x) => { while (uf[x] !== x) { uf[x] = uf[uf[x]]; x = uf[x]; } return x; };
+      const union = (a, b) => { const ra = find(a), rb = find(b); if (ra !== rb) uf[rb] = ra; };
+
+      const clampLocal = (p) => {
+        const cx = Math.max(0, Math.min(B.bw - 1, Math.round(((p.x0 + p.x1) * 0.5) * map.gScale) - B.minX));
+        const cy = Math.max(0, Math.min(B.bh - 1, Math.round(((p.y0 + p.y1) * 0.5) * map.gScale) - B.minY));
+        return { cx, cy };
+      };
+
+      for (let i = 0; i < group.length; i++) {
+        const p1 = group[i];
+        const c1 = clampLocal(p1);
+        for (let j = i + 1; j < group.length; j++) {
+          const p2 = group[j];
+          const c2 = clampLocal(p2);
+
+          // Check geometric pinch along straight segment between centers
+          const r1 = dist[c1.cy * B.bw + c1.cx] / 3;
+          const r2 = dist[c2.cy * B.bw + c2.cx] / 3;
+          const dx = c2.cx - c1.cx, dy = c2.cy - c1.cy;
+          const steps = Math.max(2, Math.ceil(Math.hypot(dx, dy)));
+          const s0 = Math.floor(steps * 0.20), s1 = Math.ceil(steps * 0.80);
+          let minMidR = 1e9;
+          for (let s = s0; s <= s1; s++) {
+            const sx = Math.max(0, Math.min(B.bw - 1, Math.round(c1.cx + (dx * s) / steps)));
+            const sy = Math.max(0, Math.min(B.bh - 1, Math.round(c1.cy + (dy * s) / steps)));
+            const r = dist[sy * B.bw + sx] / 3;
+            if (r < minMidR) minMidR = r;
+          }
+          const hasPinch = (minMidR === 0) || (minMidR < 0.72 * Math.min(r1, r2));
+
+          // Check if dark text ink sits in the vertical gap (missed middle line like "MASS OF ABOUT" / "THE GAME,")
+          let hasMissedMiddleLine = false;
+          const ox0 = Math.max(p1.x0, p2.x0), ox1 = Math.min(p1.x1, p2.x1);
+          const upper = p1.y0 <= p2.y0 ? p1 : p2;
+          const lower = p1.y0 <= p2.y0 ? p2 : p1;
+          if (ox1 > ox0 + 8 && lower.y0 > upper.y1 + 2) {
+            const gx0 = Math.max(0, Math.floor(ox0 * map.gScale));
+            const gx1 = Math.min(map.gW - 1, Math.ceil(ox1 * map.gScale));
+            const gy0 = Math.max(0, Math.floor((upper.y1 + 2) * map.gScale));
+            const gy1 = Math.min(map.gH - 1, Math.ceil((lower.y0 - 2) * map.gScale));
+            let darkInkPx = 0;
+            for (let y = gy0; y <= gy1; y++) {
+              const rOff = y * map.gW;
+              for (let x = gx0; x <= gx1; x++) {
+                const lx = x - B.minX, ly = y - B.minY;
+                if (lx >= 0 && lx < B.bw && ly >= 0 && ly < B.bh && B.mask[ly * B.bw + lx]) {
+                  if (map.luma[rOff + x] <= 115) darkInkPx++;
+                }
+              }
+            }
+            if (darkInkPx >= 18) hasMissedMiddleLine = true;
+          }
+
+          if (hasMissedMiddleLine || !hasPinch) {
+            union(i, j);
+          }
+        }
+      }
+
+      const mergedMap = new Map();
+      for (let i = 0; i < group.length; i++) {
+        const r = find(i);
+        const p = group[i];
+        let m = mergedMap.get(r);
+        if (!m) {
+          m = { words: [], lines: [], x0: 1e9, y0: 1e9, x1: -1, y1: -1, bubbleId: p.bubbleId, fromSafetyNet: false };
+          mergedMap.set(r, m);
+        }
+        if (p.words) for (const w of p.words) m.words.push(w);
+        if (p.lines) for (const ln of p.lines) m.lines.push(ln);
+        if (p.x0 < m.x0) m.x0 = p.x0;
+        if (p.y0 < m.y0) m.y0 = p.y0;
+        if (p.x1 > m.x1) m.x1 = p.x1;
+        if (p.y1 > m.y1) m.y1 = p.y1;
+      }
+      return Array.from(mergedMap.values());
+    }
+
+    function pushCandidateFromMask(mask, minX, minY, bw, bh, para, isFloating, bubbleId) {
+      const runMask = erodeMask4(mask, bw, bh, 1);
+      // Verify runMask isn't empty on tiny bubbles
+      let hasAny = false;
+      for (let i = 0; i < runMask.length; i++) if (runMask[i]) { hasAny = true; break; }
+      const useMask = hasAny ? runMask : mask;
+      const { rowRuns, coreMinX, coreMaxX, coreMinY, coreMaxY } =
+        buildRowRunsAndCore(useMask, minX, minY, bw, bh, 64);
+
+      candidates.push({
+        x0: Math.max(0, Math.floor(minX * map.invScale)),
+        y0: Math.max(0, Math.floor(minY * map.invScale)),
+        x1: Math.min(width, Math.ceil((minX + bw) * map.invScale)),
+        y1: Math.min(height, Math.ceil((minY + bh) * map.invScale)),
+        coreX0: Math.max(0, Math.floor(coreMinX * map.invScale)),
+        coreY0: Math.max(0, Math.floor(coreMinY * map.invScale)),
+        coreX1: Math.min(width, Math.ceil((coreMaxX + 1) * map.invScale)),
+        coreY1: Math.min(height, Math.ceil((coreMaxY + 1) * map.invScale)),
+        rowRuns,
+        bubbleId: (typeof bubbleId === 'number') ? bubbleId : -1,
+        isFloating: Boolean(isFloating),
+        paraWords: para && para.words ? para.words : null
+      });
+    }
+
+    // Closed bubbles (Case 1: single paragraph, Case 2: Text-Seeded Multi-Source BFS for double/triple bubbles)
+    for (const [bid, rawGroup] of byBubble.entries()) {
+      const B = map.bubbles[bid];
+      const group = mergeFalseSplitsInBubble(B, rawGroup);
+
+      if (group.length === 1) {
+        const p = group[0];
+        if (p.fromSafetyNet) {
+          pushCandidateFromMask(B.mask, B.minX, B.minY, B.bw, B.bh, p, false, bid);
+          continue;
+        }
+        const gx0 = Math.floor(p.x0 * map.gScale) - B.minX;
+        const gy0 = Math.floor(p.y0 * map.gScale) - B.minY;
+        const gx1 = Math.ceil(p.x1 * map.gScale) - B.minX;
+        const gy1 = Math.ceil(p.y1 * map.gScale) - B.minY;
+        const tw = Math.max(10, gx1 - gx0);
+        const th = Math.max(10, gy1 - gy0);
+
+        // If bubble leaked into white hair / shirt / huge margin, run bounded BFS from text seed
+        if (B.bh > th * 1.9 || B.bw > tw * 1.9) {
+          const maxEx = Math.max(22, Math.round(tw * 0.42));
+          const maxEy = Math.max(18, Math.round(th * 0.42));
+          const sx0 = Math.max(0, gx0 - 2), sy0 = Math.max(0, gy0 - 2);
+          const sx1 = Math.min(B.bw - 1, gx1 + 2), sy1 = Math.min(B.bh - 1, gy1 + 2);
+          const lx0 = Math.max(0, gx0 - maxEx), ly0 = Math.max(0, gy0 - maxEy);
+          const lx1 = Math.min(B.bw - 1, gx1 + maxEx), ly1 = Math.min(B.bh - 1, gy1 + maxEy);
+          const sub = new Uint8Array(B.bw * B.bh);
+          const q = new Int32Array(B.bw * B.bh);
+          let h = 0, t = 0;
+          for (let y = sy0; y <= sy1; y++) {
+            for (let x = sx0; x <= sx1; x++) {
+              const idx = y * B.bw + x;
+              if (B.mask[idx]) { sub[idx] = 1; q[t++] = idx; }
+            }
+          }
+          while (h < t) {
+            const cur = q[h++];
+            const cy = (cur / B.bw) | 0;
+            const cx = cur - cy * B.bw;
+            if (cx > lx0 && B.mask[cur - 1] && !sub[cur - 1]) { sub[cur - 1] = 1; q[t++] = cur - 1; }
+            if (cx < lx1 && B.mask[cur + 1] && !sub[cur + 1]) { sub[cur + 1] = 1; q[t++] = cur + 1; }
+            if (cy > ly0 && B.mask[cur - B.bw] && !sub[cur - B.bw]) { sub[cur - B.bw] = 1; q[t++] = cur - B.bw; }
+            if (cy < ly1 && B.mask[cur + B.bw] && !sub[cur + B.bw]) { sub[cur + B.bw] = 1; q[t++] = cur + B.bw; }
+          }
+          // Extract tight sub-mask
+          let mnx = B.bw, mxx = -1, mny = B.bh, mxy = -1;
+          for (let y = 0; y < B.bh; y++) for (let x = 0; x < B.bw; x++) {
+            if (sub[y * B.bw + x]) {
+              if (x < mnx) mnx = x; if (x > mxx) mxx = x;
+              if (y < mny) mny = y; if (y > mxy) mxy = y;
+            }
+          }
+          if (mxx >= mnx && mxy >= mny) {
+            const sbw = mxx - mnx + 1, sbh = mxy - mny + 1;
+            const sm = new Uint8Array(sbw * sbh);
+            for (let ry = 0; ry < sbh; ry++) for (let rx = 0; rx < sbw; rx++) {
+              sm[ry * sbw + rx] = sub[(mny + ry) * B.bw + (mnx + rx)];
+            }
+            const { filled } = fillInteriorHoles(sm, sbw, sbh);
+            pushCandidateFromMask(filled, B.minX + mnx, B.minY + mny, sbw, sbh, p, false, bid);
+            continue;
+          }
+        }
+        pushCandidateFromMask(B.mask, B.minX, B.minY, B.bw, B.bh, p, false, bid);
+      } else {
+        // Case 2: Text-Seeded Multi-Source BFS inside shared touching double/triple bubble!
+        const total = B.bw * B.bh;
+        const labels = new Int16Array(total);
+        const q = new Int32Array(total);
+        let h = 0, t = 0;
+        const seedLimits = [];
+
+        for (let k = 0; k < group.length; k++) {
+          const p = group[k];
+          const gx0 = Math.floor(p.x0 * map.gScale) - B.minX;
+          const gy0 = Math.floor(p.y0 * map.gScale) - B.minY;
+          const gx1 = Math.ceil(p.x1 * map.gScale) - B.minX;
+          const gy1 = Math.ceil(p.y1 * map.gScale) - B.minY;
+          const tw = Math.max(10, gx1 - gx0);
+          const th = Math.max(10, gy1 - gy0);
+          const maxEx = Math.max(26, Math.round(Math.max(tw, th) * 0.45));
+          seedLimits.push({
+            lx0: Math.max(0, gx0 - maxEx),
+            ly0: Math.max(0, gy0 - maxEx),
+            lx1: Math.min(B.bw - 1, gx1 + maxEx),
+            ly1: Math.min(B.bh - 1, gy1 + maxEx)
+          });
+
+          const sx0 = Math.max(0, gx0 - 2), sy0 = Math.max(0, gy0 - 2);
+          const sx1 = Math.min(B.bw - 1, gx1 + 2), sy1 = Math.min(B.bh - 1, gy1 + 2);
+          for (let y = sy0; y <= sy1; y++) {
+            for (let x = sx0; x <= sx1; x++) {
+              const idx = y * B.bw + x;
+              if (B.mask[idx] && labels[idx] === 0) {
+                labels[idx] = k + 1;
+                q[t++] = idx;
+              }
+            }
+          }
+        }
+
+        // Simultaneous BFS outward from text seeds (split line falls strictly in empty white gap!)
+        while (h < t) {
+          const cur = q[h++];
+          const lab = labels[cur];
+          const lim = seedLimits[lab - 1];
+          const cy = (cur / B.bw) | 0;
+          const cx = cur - cy * B.bw;
+          if (cx > lim.lx0 && B.mask[cur - 1] && labels[cur - 1] === 0) { labels[cur - 1] = lab; q[t++] = cur - 1; }
+          if (cx < lim.lx1 && B.mask[cur + 1] && labels[cur + 1] === 0) { labels[cur + 1] = lab; q[t++] = cur + 1; }
+          if (cy > lim.ly0 && B.mask[cur - B.bw] && labels[cur - B.bw] === 0) { labels[cur - B.bw] = lab; q[t++] = cur - B.bw; }
+          if (cy < lim.ly1 && B.mask[cur + B.bw] && labels[cur + B.bw] === 0) { labels[cur + B.bw] = lab; q[t++] = cur + B.bw; }
+        }
+
+        for (let k = 0; k < group.length; k++) {
+          const lab = k + 1;
+          let mnx = B.bw, mxx = -1, mny = B.bh, mxy = -1;
+          for (let y = 0; y < B.bh; y++) {
+            const rOff = y * B.bw;
+            for (let x = 0; x < B.bw; x++) {
+              if (labels[rOff + x] === lab) {
+                if (x < mnx) mnx = x; if (x > mxx) mxx = x;
+                if (y < mny) mny = y; if (y > mxy) mxy = y;
+              }
+            }
+          }
+          if (mxx < mnx || mxy < mny) continue;
+          const sbw = mxx - mnx + 1, sbh = mxy - mny + 1;
+          const sm = new Uint8Array(sbw * sbh);
+          for (let ry = 0; ry < sbh; ry++) {
+            const srcOff = (mny + ry) * B.bw + mnx;
+            const dstOff = ry * sbw;
+            for (let rx = 0; rx < sbw; rx++) {
+              if (labels[srcOff + rx] === lab) sm[dstOff + rx] = 1;
+            }
+          }
+          const { filled } = fillInteriorHoles(sm, sbw, sbh);
+          pushCandidateFromMask(filled, B.minX + mnx, B.minY + mny, sbw, sbh, group[k], false);
+        }
+      }
+    }
+
+    // Case 3: Open-edge / margin-connected paragraphs (bounded local Magic-Wand + full text bbox safety)
+    for (let i = 0; i < openParas.length; i++) {
+      const p = openParas[i];
+      const gx0 = Math.max(0, Math.floor(p.x0 * map.gScale));
+      const gy0 = Math.max(0, Math.floor(p.y0 * map.gScale));
+      const gx1 = Math.min(map.gW - 1, Math.ceil(p.x1 * map.gScale));
+      const gy1 = Math.min(map.gH - 1, Math.ceil(p.y1 * map.gScale));
+      const padX = 24, padY = 20;
+      const bx0 = Math.max(0, gx0 - padX), by0 = Math.max(0, gy0 - padY);
+      const bx1 = Math.min(map.gW - 1, gx1 + padX), by1 = Math.min(map.gH - 1, gy1 + padY);
+      const bw = bx1 - bx0 + 1, bh = by1 - by0 + 1;
+
+      const local = new Uint8Array(bw * bh);
+      const lq = new Int32Array(bw * bh);
+      let lh = 0, lt = 0;
+      const sx0 = Math.max(bx0, gx0 - 3), sy0 = Math.max(by0, gy0 - 3);
+      const sx1 = Math.min(bx1, gx1 + 3), sy1 = Math.min(by1, gy1 + 3);
+      for (let y = sy0; y <= sy1; y++) {
+        for (let x = sx0; x <= sx1; x++) {
+          const gp = y * map.gW + x;
+          const lp = (y - by0) * bw + (x - bx0);
+          if (map.whiteMask[gp] && map.bubbleIdGrid[gp] < 0 && !local[lp]) {
+            local[lp] = 1; lq[lt++] = lp;
+          }
+        }
+      }
+      while (lh < lt) {
+        const cur = lq[lh++];
+        const ly = (cur / bw) | 0;
+        const lx = cur - ly * bw;
+        const gx = bx0 + lx, gy = by0 + ly;
+        if (lx > 0 && !local[cur - 1] && map.whiteMask[gy * map.gW + gx - 1] && map.bubbleIdGrid[gy * map.gW + gx - 1] < 0) {
+          local[cur - 1] = 1; lq[lt++] = cur - 1;
+        }
+        if (lx < bw - 1 && !local[cur + 1] && map.whiteMask[gy * map.gW + gx + 1] && map.bubbleIdGrid[gy * map.gW + gx + 1] < 0) {
+          local[cur + 1] = 1; lq[lt++] = cur + 1;
+        }
+        if (ly > 0 && !local[cur - bw] && map.whiteMask[(gy - 1) * map.gW + gx] && map.bubbleIdGrid[(gy - 1) * map.gW + gx] < 0) {
+          local[cur - bw] = 1; lq[lt++] = cur - bw;
+        }
+        if (ly < bh - 1 && !local[cur + bw] && map.whiteMask[(gy + 1) * map.gW + gx] && map.bubbleIdGrid[(gy + 1) * map.gW + gx] < 0) {
+          local[cur + bw] = 1; lq[lt++] = cur + bw;
+        }
+      }
+
+      // Ensure every pixel of the paragraph's text bbox is enclosed so edge letters are NEVER clipped!
+      const tx0 = Math.max(0, gx0 - 2) - bx0, ty0 = Math.max(0, gy0 - 2) - by0;
+      const tx1 = Math.min(map.gW - 1, gx1 + 2) - bx0, ty1 = Math.min(map.gH - 1, gy1 + 2) - by0;
+      for (let y = ty0; y <= ty1; y++) {
+        for (let x = tx0; x <= tx1; x++) local[y * bw + x] = 1;
+      }
+
+      const { filled } = fillInteriorHoles(local, bw, bh);
+      // Clip tightly to text + modest margin so open-edge background doesn't expand across page margins
+      const cx0 = Math.max(0, gx0 - 10) - bx0, cy0 = Math.max(0, gy0 - 8) - by0;
+      const cx1 = Math.min(map.gW - 1, gx1 + 10) - bx0, cy1 = Math.min(map.gH - 1, gy1 + 8) - by0;
+      const sbw = cx1 - cx0 + 1, sbh = cy1 - cy0 + 1;
+      const sm = new Uint8Array(sbw * sbh);
+      for (let ry = 0; ry < sbh; ry++) {
+        for (let rx = 0; rx < sbw; rx++) sm[ry * sbw + rx] = filled[(cy0 + ry) * bw + (cx0 + rx)];
+      }
+      pushCandidateFromMask(sm, bx0 + cx0, by0 + cy0, sbw, sbh, p, true);
+    }
+
+    candidates.sort(function (a, b) {
+      return Math.abs(a.y0 - b.y0) > 28 ? (a.y0 - b.y0) : (a.x0 - b.x0);
+    });
+    return candidates;
+  }
+
+  function detectSpeechBubblesCV(ctx, width, height) {
+    // Legacy JPN fallback: uses closed-bubble map directly with hole-fill
+    const map = buildClosedBubbleMap(ctx, width, height);
+    const paras = groupWordsIntoParagraphs([], map, width, height);
+    return snapBubbleMasksToParagraphs(paras, map, width, height);
+  }
+
+  // =========================================================================
+  // 2. PER-BUBBLE CLEAN CROP OCR (Upscaled + Bleed-through Cleared)
+  // =========================================================================
+  const VALID_SHORT_WORDS = new Set([
+    'a', 'i', 'no', 'oh', 'ok', 'hi', 'ah', 'ow', 'up', 'go', 'so', 'do', 'if', 'in', 'on', 'at',
+    'it', 'is', 'me', 'my', 'we', 'to', 'by', 'of', 'or', 'as', 'be', 'he', 'an', 'am', 'eh', 'hm',
+    'ha', 'yo', 'ex', 'kg', 'km', 'cm', 'mm', 'mg', 'ms', 'tv', 'vs', 'mr', 'dr', 'us', 'ya'
+  ]);
+
+  function isValidWord(w, srcLangHint) {
+    const text = (w.text || '').trim();
+    if (!text) return false;
+    const conf = w.confidence ?? 0;
+
+    // Preserve standalone comic punctuation (!, ?, ?!, ...) at low confidence
+    if (/^[!?.…,;:'"()-]+$/.test(text)) {
+      return conf >= 18 && text.length <= 5;
+    }
+
+    const hasPunct = /[!?.,'":;\-]/.test(text);
+    const minConf = hasPunct ? Math.min(18, CONFIG.WORD_MIN_CONF) : CONFIG.WORD_MIN_CONF;
+    if (conf < minConf) return false;
+
+    const validChars = (text.match(/[A-Za-z0-9\u3040-\u30FF\u4E00-\u9FAF]/g) || []).length;
+    const junkChars = (text.match(/[|_=\[\]{}<>\\\/~^+$#@*%¢«»]/g) || []).length;
+    if (validChars === 0 || (junkChars >= validChars && validChars < 2)) return false;
+
+    if (srcLangHint === 'eng') {
+      const stripped = text.replace(/[^A-Za-z0-9]/g, '');
+      if (stripped.length === 1 && !/[AIai0-9]/.test(stripped) && conf < 72) return false;
+      if (stripped.length === 1 && /[AIai]/.test(stripped) && conf < 20) return false;
+    }
+    return true;
+  }
+
+  function validateFinalBubbleText(text, avgConf, srcLangHint) {
+    if (!text || avgConf < CONFIG.BLOCK_MIN_CONF) return false;
+    const jpCount = (text.match(/[\u3040-\u30FF\u4E00-\u9FAF]/g) || []).length;
+    if (srcLangHint !== 'eng' && jpCount >= 1) {
+      return jpCount >= 2 || avgConf >= 70;
+    }
+    const cleanAlpha = text.replace(/[^A-Za-z]/g, '');
+    const cleanDigits = text.replace(/[^0-9]/g, '');
+    // Reject pure numbers / page numbers / single-letter bubbles
+    if (cleanAlpha.length < 2) return false;
+    // Reject tiny 2-char non-word face artifacts unless known short word with high conf
+    if (cleanAlpha.length === 2) {
+      if (!VALID_SHORT_WORDS.has(cleanAlpha.toLowerCase())) return false;
+      if (avgConf < 82) return false;
+    }
+    const hasVowel = /[AEIOUYaeiouy]/.test(cleanAlpha);
+    const isInterjection = /\b(hmm+|shh+|psst+|grr+|brr+|tsk+|zzz+)\b/i.test(text);
+    if (!hasVowel && !isInterjection) return false;
+    const words = text.split(/\s+/).filter(Boolean);
+    if (words.length <= 2 && cleanAlpha.length <= 4 && avgConf < 78) {
+      const anyReal = words.some(function (wd) {
+        const core = wd.replace(/[^A-Za-z]/g, '').toLowerCase();
+        return VALID_SHORT_WORDS.has(core);
+      });
+      if (!anyReal) return false;
+    }
+    const den = Math.max(1, text.replace(/[\s.,!?'":;\-()]/g, '').length);
+    if ((cleanAlpha.length + cleanDigits.length) / den < 0.62) return false;
+    return true;
+  }
+
+  // Adaptive bleed-through cleanup: estimates crop p90 white & p5 dark so scan noise vanishes
+  function clearCropBleedThrough(cropCtx, x, y, w, h) {
+    const imgD = cropCtx.getImageData(x, y, w, h);
+    const d = imgD.data;
+    const hist = new Int32Array(256);
+    const luma = new Uint8Array(w * h);
+    for (let i = 0, p = 0; i < d.length; i += 4, p++) {
+      const l = (d[i] * 77 + d[i + 1] * 150 + d[i + 2] * 29) >> 8;
+      luma[p] = l;
+      hist[l]++;
+    }
+    const total = w * h;
+    let acc = 0, blackRef = 0, whiteRef = 250;
+    const p5 = Math.floor(total * 0.05);
+    const p90 = Math.floor(total * 0.90);
+    for (let v = 0; v < 256; v++) {
+      acc += hist[v];
+      if (acc >= p5 && blackRef === 0) blackRef = v;
+      if (acc >= p90) { whiteRef = v; break; }
+    }
+    const whiteCut = Math.max(165, Math.min(205, whiteRef - 38));
+    const blackCut = Math.min(90, blackRef + 15);
+    const range = Math.max(1, whiteCut - blackCut);
+    const invRange = 255 / range;
+    let inkMinY = h, inkMaxY = -1, inkPx = 0;
+    for (let py = 0; py < h; py++) {
+      const rOff = py * w;
+      for (let px = 0; px < w; px++) {
+        const p = rOff + px;
+        const l = luma[p];
+        let v;
+        if (l >= whiteCut) v = 255;
+        else if (l <= blackCut) v = 0;
+        else v = Math.round((l - blackCut) * invRange);
+        if (v < 110) {
+          inkPx++;
+          if (py < inkMinY) inkMinY = py;
+          if (py > inkMaxY) inkMaxY = py;
+        }
+        const i = p * 4;
+        d[i] = v; d[i + 1] = v; d[i + 2] = v; d[i + 3] = 255;
+      }
+    }
+    cropCtx.putImageData(imgD, x, y);
+    return { inkMinY, inkMaxY, inkSpan: inkMaxY >= inkMinY ? (inkMaxY - inkMinY + 1) : 0, inkPx };
+  }
+
+  function extractValidWords(data, srcLangHint) {
+    const words = [];
+    if (Array.isArray(data.words) && data.words.length > 0) {
+      for (let wi = 0; wi < data.words.length; wi++) {
+        const wItem = data.words[wi];
+        if (isValidWord(wItem, srcLangHint)) words.push(wItem);
+      }
+    } else if (Array.isArray(data.blocks)) {
+      for (let bi = 0; bi < data.blocks.length; bi++) {
+        const paras = data.blocks[bi].paragraphs || [];
+        for (let pi = 0; pi < paras.length; pi++) {
+          const lines = paras[pi].lines || [];
+          for (let li = 0; li < lines.length; li++) {
+            const lwords = lines[li].words || [];
+            for (let wi = 0; wi < lwords.length; wi++) {
+              const wItem = lwords[wi];
+              if (isValidWord(wItem, srcLangHint)) words.push(wItem);
+            }
+          }
+        }
+      }
+    }
+    return words;
+  }
+
+  function measureWordCoverage(words, border, inkInfo) {
+    if (!words.length) return { charCount: 0, vCov: 0 };
+    let minY = 1e9, maxY = -1, chars = 0;
+    for (let i = 0; i < words.length; i++) {
+      const w = words[i];
+      if (w.bbox.y0 - border < minY) minY = w.bbox.y0 - border;
+      if (w.bbox.y1 - border > maxY) maxY = w.bbox.y1 - border;
+      chars += ((w.text || '').match(/[A-Za-z0-9\u3040-\u30FF\u4E00-\u9FAF]/g) || []).length;
+    }
+    const wSpan = maxY >= minY ? (maxY - minY) : 0;
+    const vCov = inkInfo.inkSpan > 0 ? Math.min(1, wSpan / inkInfo.inkSpan) : 1;
+    return { charCount: chars, vCov };
+  }
+
+  function sortWordsReadingOrder(words) {
+    if (words.length <= 1) return words;
+    const items = words.map(function (w) {
+      const h = Math.max(1, w.bbox.y1 - w.bbox.y0);
+      return { w, cy: (w.bbox.y0 + w.bbox.y1) * 0.5, h, x0: w.bbox.x0 };
+    });
+    items.sort(function (a, b) { return a.cy - b.cy; });
+    const lines = [];
+    for (let i = 0; i < items.length; i++) {
+      const it = items[i];
+      let placed = false;
+      for (let li = 0; li < lines.length; li++) {
+        const ln = lines[li];
+        if (Math.abs(it.cy - ln.cy) <= 0.55 * Math.min(it.h, ln.h)) {
+          ln.items.push(it);
+          ln.cy = (ln.cy * (ln.items.length - 1) + it.cy) / ln.items.length;
+          ln.h = Math.max(ln.h, it.h);
+          placed = true;
+          break;
+        }
+      }
+      if (!placed) lines.push({ cy: it.cy, h: it.h, items: [it] });
+    }
+    lines.sort(function (a, b) { return a.cy - b.cy; });
+    const out = [];
+    for (let li = 0; li < lines.length; li++) {
+      lines[li].items.sort(function (a, b) { return a.x0 - b.x0; });
+      for (let k = 0; k < lines[li].items.length; k++) out.push(lines[li].items[k].w);
+    }
+    return out;
+  }
+
+  async function ensureOcr(source, origin, langSpec) {
+    const targetLang = langSpec === 'eng' ? 'eng' : (langSpec === 'jpn' ? 'jpn+jpn_vert' : 'eng+jpn+jpn_vert');
+    if (ocrWorker && currentOcrLang === targetLang) return ocrWorker;
+
+    if (ocrPromise) {
+      await ocrPromise.catch(function () {});
+      if (ocrWorker && currentOcrLang === targetLang) return ocrWorker;
+    }
+
+    post(source, origin, { type: 'STATUS', engine: 'ocr', status: 'LOADING', detail: 'init ' + targetLang });
+    ocrPromise = (async function () {
+      try {
+        if (ocrWorker) {
+          try { await ocrWorker.terminate(); } catch (_) {}
+          ocrWorker = null;
+        }
+        const logger = function (m) {
+          if (m && m.status) {
+            const pct = typeof m.progress === 'number' ? (' ' + Math.round(m.progress * 100) + '%') : '';
+            post(source, origin, { type: 'STATUS', engine: 'ocr', status: 'LOADING', detail: m.status + pct });
+          }
+        };
+
+        let worker;
+        try {
+          worker = await window.Tesseract.createWorker(targetLang, 1, {
+            langPath: CONFIG.TESS_FAST_PATH,
+            logger: logger
+          });
+        } catch (_) {
+          worker = await window.Tesseract.createWorker(targetLang, 1, { logger: logger });
+        }
+
+        await worker.setParameters({ tessedit_pageseg_mode: '6' });
+        ocrWorker = worker;
+        currentOcrLang = targetLang;
+        post(source, origin, { type: 'STATUS', engine: 'ocr', status: 'READY', detail: '' });
+        return worker;
+      } catch (err) {
+        ocrPromise = null;
+        post(source, origin, { type: 'STATUS', engine: 'ocr', status: 'ERROR', detail: '' });
+        throw err;
+      }
+    })();
+
+    return ocrPromise;
+  }
+
+  function rescueMissingInkBands(cropCanvas, cropCtx, sw, sh, border, ocrScale, words, worker, srcLangHint) {
+    // Analyze cleaned [border..border+sw, border..border+sh] region for uncovered ink lines/edges
+    const imgD = cropCtx.getImageData(border, border, sw, sh);
+    const d = imgD.data;
+    const rowInk = new Int32Array(sh);
+    for (let y = 0; y < sh; y++) {
+      let c = 0;
+      const rOff = y * sw;
+      for (let x = 0; x < sw; x++) {
+        if (d[(rOff + x) * 4] < 110) c++;
+      }
+      rowInk[y] = c;
+    }
+
+    const minBandH = Math.max(6, Math.round(5 * ocrScale));
+    const bands = [];
+    let inB = false, by0 = 0, gap = 0;
+    for (let y = 0; y < sh; y++) {
+      if (rowInk[y] >= 4) {
+        if (!inB) { inB = true; by0 = y; }
+        gap = 0;
+      } else if (inB) {
+        gap++;
+        if (gap > 2) {
+          const by1 = y - gap;
+          if (by1 - by0 + 1 >= minBandH) bands.push({ by0, by1 });
+          inB = false;
+        }
+      }
+    }
+    if (inB && sh - 1 - by0 + 1 >= minBandH) bands.push({ by0, by1: sh - 1 });
+
+    const edgeThr = Math.round(14 * ocrScale);
+    const incomplete = [];
+    for (let bi = 0; bi < bands.length && incomplete.length < 3; bi++) {
+      const b = bands[bi];
+      let inkX0 = sw, inkX1 = -1;
+      for (let y = b.by0; y <= b.by1; y++) {
+        const rOff = y * sw;
+        for (let x = 0; x < sw; x++) {
+          if (d[(rOff + x) * 4] < 110) {
+            if (x < inkX0) inkX0 = x;
+            if (x > inkX1) inkX1 = x;
+          }
+        }
+      }
+      if (inkX1 - inkX0 < Math.round(10 * ocrScale)) continue;
+
+      let minWX = Infinity, maxWX = -1, bandWordCnt = 0;
+      for (let wi = 0; wi < words.length; wi++) {
+        const w = words[wi];
+        const wy0 = w.bbox.y0 - border, wy1 = w.bbox.y1 - border;
+        const ov = Math.min(wy1, b.by1) - Math.max(wy0, b.by0);
+        const hMin = Math.max(1, Math.min(wy1 - wy0, b.by1 - b.by0));
+        if (ov >= 0.30 * hMin) {
+          bandWordCnt++;
+          const wx0 = w.bbox.x0 - border, wx1 = w.bbox.x1 - border;
+          if (wx0 < minWX) minWX = wx0;
+          if (wx1 > maxWX) maxWX = wx1;
+        }
+      }
+      const needRescue = (bandWordCnt === 0) || (minWX - inkX0 >= edgeThr) || (inkX1 - maxWX >= edgeThr);
+      if (needRescue) incomplete.push(b);
+    }
+
+    if (!incomplete.length) return words;
+
+    const lineCanvas = document.createElement('canvas');
+    const lineCtx = lineCanvas.getContext('2d', { willReadFrequently: true });
+    const added = words.slice();
+
+    return (async function () {
+      try {
+        await worker.setParameters({ tessedit_pageseg_mode: '7' });
+        for (let i = 0; i < incomplete.length; i++) {
+          const b = incomplete[i];
+          const srcY = Math.max(0, border + b.by0 - 6);
+          const srcH = Math.min(cropCanvas.height - srcY, (b.by1 - b.by0 + 1) + 12);
+          if (srcH < 6) continue;
+          const lPad = 12;
+          lineCanvas.width = sw + lPad * 2;
+          lineCanvas.height = srcH + lPad * 2;
+          lineCtx.fillStyle = '#ffffff';
+          lineCtx.fillRect(0, 0, lineCanvas.width, lineCanvas.height);
+          lineCtx.drawImage(cropCanvas, border, srcY, sw, srcH, lPad, lPad, sw, srcH);
+
+          const res = await worker.recognize(lineCanvas, {}, { blocks: true, text: true });
+          const data = (res && res.data) || {};
+          const rawLineWords = Array.isArray(data.words) ? data.words : [];
+          for (let wi = 0; wi < rawLineWords.length; wi++) {
+            const rw = rawLineWords[wi];
+            const txt = (rw.text || '').trim();
+            if (!txt || (rw.confidence ?? 0) < 16) continue;
+            const validChars = (txt.match(/[A-Za-z0-9]/g) || []).length;
+            if (validChars === 0 && !/^[!?.…,;:'"()-]+$/.test(txt)) continue;
+            const mapped = {
+              text: txt,
+              confidence: rw.confidence ?? 30,
+              bbox: {
+                x0: border + (rw.bbox.x0 - lPad),
+                y0: srcY + (rw.bbox.y0 - lPad),
+                x1: border + (rw.bbox.x1 - lPad),
+                y1: srcY + (rw.bbox.y1 - lPad)
+              }
+            };
+            // Only add if it doesn't overlap an existing word (IoU < 0.35)
+            const mArea = Math.max(1, (mapped.bbox.x1 - mapped.bbox.x0) * (mapped.bbox.y1 - mapped.bbox.y0));
+            let dup = false;
+            for (let ei = 0; ei < added.length; ei++) {
+              const ex = added[ei].bbox;
+              const ix0 = Math.max(mapped.bbox.x0, ex.x0), iy0 = Math.max(mapped.bbox.y0, ex.y0);
+              const ix1 = Math.min(mapped.bbox.x1, ex.x1), iy1 = Math.min(mapped.bbox.y1, ex.y1);
+              if (ix1 > ix0 && iy1 > iy0) {
+                const inter = (ix1 - ix0) * (iy1 - iy0);
+                const eArea = Math.max(1, (ex.x1 - ex.x0) * (ex.y1 - ex.y0));
+                if (inter / Math.min(mArea, eArea) > 0.35) { dup = true; break; }
+              }
+            }
+            if (!dup) added.push(mapped);
+          }
+        }
+        return added;
+      } finally {
+        lineCanvas.width = 0;
+        lineCanvas.height = 0;
+      }
+    })();
+  }
+
+  function tightReSnapMaskToWords(wx0, wy0, wx1, wy1, cand, map, fullW, fullH) {
+    const textW = Math.max(12, wx1 - wx0);
+    const textH = Math.max(12, wy1 - wy0);
+    const gx0 = Math.max(0, Math.floor(wx0 * map.gScale));
+    const gy0 = Math.max(0, Math.floor(wy0 * map.gScale));
+    const gx1 = Math.min(map.gW - 1, Math.ceil(wx1 * map.gScale));
+    const gy1 = Math.min(map.gH - 1, Math.ceil(wy1 * map.gScale));
+    const maxEx = Math.max(20, Math.round(Math.max(textW, textH) * map.gScale * 0.55));
+    const maxEy = Math.max(18, Math.round(Math.max(textW, textH) * map.gScale * 0.55));
+
+    const host = (cand.bubbleId >= 0 && map.bubbles[cand.bubbleId]) ? map.bubbles[cand.bubbleId] : null;
+    const lx0 = Math.max(0, gx0 - maxEx), ly0 = Math.max(0, gy0 - maxEy);
+    const lx1 = Math.min(map.gW - 1, gx1 + maxEx), ly1 = Math.min(map.gH - 1, gy1 + maxEy);
+    const bw = lx1 - lx0 + 1, bh = ly1 - ly0 + 1;
+    if (bw < 6 || bh < 6) return null;
+
+    const allowed = (gx, gy) => {
+      if (host) {
+        const hx = gx - host.minX, hy = gy - host.minY;
+        return hx >= 0 && hx < host.bw && hy >= 0 && hy < host.bh && host.mask[hy * host.bw + hx] === 1;
+      }
+      return map.whiteMask[gy * map.gW + gx] === 1;
+    };
+
+    const sub = new Uint8Array(bw * bh);
+    const q = new Int32Array(bw * bh);
+    let h = 0, t = 0;
+    for (let gy = Math.max(ly0, gy0 - 2); gy <= Math.min(ly1, gy1 + 2); gy++) {
+      for (let gx = Math.max(lx0, gx0 - 2); gx <= Math.min(lx1, gx1 + 2); gx++) {
+        const lp = (gy - ly0) * bw + (gx - lx0);
+        if (!sub[lp] && allowed(gx, gy)) { sub[lp] = 1; q[t++] = lp; }
+      }
+    }
+    while (h < t) {
+      const cur = q[h++];
+      const ly = (cur / bw) | 0;
+      const lx = cur - ly * bw;
+      const gx = lx0 + lx, gy = ly0 + ly;
+      if (lx > 0 && !sub[cur - 1] && allowed(gx - 1, gy)) { sub[cur - 1] = 1; q[t++] = cur - 1; }
+      if (lx < bw - 1 && !sub[cur + 1] && allowed(gx + 1, gy)) { sub[cur + 1] = 1; q[t++] = cur + 1; }
+      if (ly > 0 && !sub[cur - bw] && allowed(gx, gy - 1)) { sub[cur - bw] = 1; q[t++] = cur - bw; }
+      if (ly < bh - 1 && !sub[cur + bw] && allowed(gx, gy + 1)) { sub[cur + bw] = 1; q[t++] = cur + bw; }
+    }
+    if (t < 30) return null;
+
+    let mnx = bw, mxx = -1, mny = bh, mxy = -1;
+    for (let y = 0; y < bh; y++) for (let x = 0; x < bw; x++) {
+      if (sub[y * bw + x]) {
+        if (x < mnx) mnx = x; if (x > mxx) mxx = x;
+        if (y < mny) mny = y; if (y > mxy) mxy = y;
+      }
+    }
+    if (mxx < mnx || mxy < mny) return null;
+    const sbw = mxx - mnx + 1, sbh = mxy - mny + 1;
+    const sm = new Uint8Array(sbw * sbh);
+    for (let ry = 0; ry < sbh; ry++) for (let rx = 0; rx < sbw; rx++) {
+      sm[ry * sbw + rx] = sub[(mny + ry) * bw + (mnx + rx)];
+    }
+    const { filled } = fillInteriorHoles(sm, sbw, sbh);
+    const runMask = erodeMask4(filled, sbw, sbh, 1);
+    let hasAny = false;
+    for (let i = 0; i < runMask.length; i++) if (runMask[i]) { hasAny = true; break; }
+    const { rowRuns, coreMinX, coreMaxX, coreMinY, coreMaxY } =
+      buildRowRunsAndCore(hasAny ? runMask : filled, lx0 + mnx, ly0 + mny, sbw, sbh, 64);
+
+    return {
+      bubX0: Math.max(0, Math.floor((lx0 + mnx) * map.invScale)),
+      bubY0: Math.max(0, Math.floor((ly0 + mny) * map.invScale)),
+      bubX1: Math.min(fullW, Math.ceil((lx0 + mxx + 1) * map.invScale)),
+      bubY1: Math.min(fullH, Math.ceil((ly0 + mxy + 1) * map.invScale)),
+      coreX0: Math.max(0, Math.floor(coreMinX * map.invScale)),
+      coreY0: Math.max(0, Math.floor(coreMinY * map.invScale)),
+      coreX1: Math.min(fullW, Math.ceil((coreMaxX + 1) * map.invScale)),
+      coreY1: Math.min(fullH, Math.ceil((coreMaxY + 1) * map.invScale)),
+      rowRuns
+    };
+  }
+
+  async function recognizeBubblesFromCandidates(srcCtx, candidates, srcLangHint, source, origin, id, map) {
+    if (!candidates.length) return [];
+    const worker = await ensureOcr(source, origin, srcLangHint);
+    const validBlocks = [];
+    const baseBorder = 12;
+    const cropCanvas = document.createElement('canvas');
+    const cropCtx = cropCanvas.getContext('2d', { willReadFrequently: true });
+
+    try {
+      for (let i = 0; i < candidates.length; i++) {
+        const cand = candidates.at(i);
+        const cw = cand.x1 - cand.x0;
+        const ch = cand.y1 - cand.y0;
+        if (cw < 14 || ch < 12) continue;
+
+        post(source, origin, { type: 'STAGE', id: id, stage: 'OCR', detail: 'อ่านบอลลูน ' + (i + 1) + '/' + candidates.length });
+
+        // Aggressive upscale for sharp comic lettering while capping memory on iPad
+        let ocrScale = 1.5;
+        if (Math.min(cw, ch) < 110) ocrScale = 2.5;
+        else if (cw < 240) ocrScale = 2.0;
+        const maxCropDim = 1050;
+        if (Math.max(cw, ch) * ocrScale > maxCropDim) {
+          ocrScale = Math.max(1.0, maxCropDim / Math.max(cw, ch));
+        }
+        const sw = Math.max(1, Math.round(cw * ocrScale));
+        const sh = Math.max(1, Math.round(ch * ocrScale));
+        const border = Math.round(baseBorder * ocrScale);
+
+        cropCanvas.width = sw + border * 2;
+        cropCanvas.height = sh + border * 2;
+        cropCtx.fillStyle = '#ffffff';
+        cropCtx.fillRect(0, 0, cropCanvas.width, cropCanvas.height);
+        cropCtx.drawImage(srcCtx.canvas, cand.x0, cand.y0, cw, ch, border, border, sw, sh);
+
+        // Pixel-exact masking using multi-segment rowRuns (margin=0 since rowRuns is already 1px eroded)
+        if (cand.rowRuns && cand.rowRuns.length > 0) {
+          const imgD = cropCtx.getImageData(border, border, sw, sh);
+          const d = imgD.data;
+          const nRows = cand.rowRuns.length;
+          for (let y = 0; y < sh; y++) {
+            const rIdx = Math.min(nRows - 1, Math.floor((y / sh) * nRows));
+            const runs = cand.rowRuns[rIdx];
+            const rowOff = y * sw;
+            for (let x = 0; x < sw; x++) {
+              let inside = false;
+              if (runs) {
+                for (let ri = 0; ri < runs.length; ri++) {
+                  const lPx = Math.floor(runs[ri][0] * sw);
+                  const rPx = Math.ceil(runs[ri][1] * sw);
+                  if (x >= lPx && x <= rPx) { inside = true; break; }
+                }
+              }
+              if (!inside) {
+                const p = (rowOff + x) * 4;
+                d[p] = 255; d[p + 1] = 255; d[p + 2] = 255; d[p + 3] = 255;
+              }
+            }
+          }
+          cropCtx.putImageData(imgD, border, border);
+        }
+
+        // Remove faint scan bleed-through & boost ink contrast
+        const inkInfo = clearCropBleedThrough(cropCtx, border, border, sw, sh);
+
+        const primaryPsm = (srcLangHint !== 'eng' && ch > cw * 1.25) ? '5' : '6';
+        await worker.setParameters({ tessedit_pageseg_mode: primaryPsm });
+        let res = await worker.recognize(cropCanvas, {}, { blocks: true, text: true });
+        let words = extractValidWords((res && res.data) || {}, srcLangHint);
+        let cov = measureWordCoverage(words, border, inkInfo);
+
+        // Multi-pass completeness fallback so top/bottom lines & mixed font sizes are never dropped
+        if (srcLangHint === 'eng' && inkInfo.inkPx > 40 && (cov.vCov < 0.60 || words.length < 2)) {
+          await worker.setParameters({ tessedit_pageseg_mode: '4' });
+          const res4 = await worker.recognize(cropCanvas, {}, { blocks: true, text: true });
+          const w4 = extractValidWords((res4 && res4.data) || {}, srcLangHint);
+          const cov4 = measureWordCoverage(w4, border, inkInfo);
+          if (cov4.charCount > cov.charCount) {
+            words = w4;
+            cov = cov4;
+          }
+          if (cov.vCov < 0.55) {
+            await worker.setParameters({ tessedit_pageseg_mode: '11' });
+            const res11 = await worker.recognize(cropCanvas, {}, { blocks: true, text: true });
+            const w11 = extractValidWords((res11 && res11.data) || {}, srcLangHint);
+            const cov11 = measureWordCoverage(w11, border, inkInfo);
+            if (cov11.charCount > cov.charCount) {
+              words = w11;
+              cov = cov11;
+            }
+          }
+        }
+
+        if (srcLangHint === 'eng' && inkInfo.inkPx > 40) {
+          words = await rescueMissingInkBands(cropCanvas, cropCtx, sw, sh, border, ocrScale, words, worker, srcLangHint);
+        }
+
+        if (!words.length) {
+          if (cand.paraWords && cand.paraWords.length > 0) {
+            words = cand.paraWords.slice();
+          } else {
+            continue;
+          }
+        }
+        words = sortWordsReadingOrder(words);
+
+        // Non-Regression Guard: keep full-page PSM 11 paragraph words if crop Re-OCR dropped >20% chars
+        const useDirectPara = (cand.paraWords && cand.paraWords.length > 0) && (() => {
+          const pChars = cand.paraWords.reduce((s, pw) => s + ((pw.text || '').match(/[A-Za-z0-9]/g) || []).length, 0);
+          const rChars = words.reduce((s, rw) => s + ((rw.text || '').match(/[A-Za-z0-9]/g) || []).length, 0);
+          return rChars < pChars * 0.80;
+        })();
+
+        const finalWords = useDirectPara ? sortWordsReadingOrder(cand.paraWords.slice()) : words;
+
+        let wx0 = Infinity, wy0 = Infinity, wx1 = -Infinity, wy1 = -Infinity;
+        let confSum = 0;
+        let alphaConfSum = 0, alphaWordCnt = 0;
+        const wordBoxes = [];
+
+        for (let wi = 0; wi < finalWords.length; wi++) {
+          const w = finalWords.at(wi);
+          const bx0 = useDirectPara ? w.x0 : Math.max(cand.x0, cand.x0 + (w.bbox.x0 - border) / ocrScale);
+          const by0 = useDirectPara ? w.y0 : Math.max(cand.y0, cand.y0 + (w.bbox.y0 - border) / ocrScale);
+          const bx1 = useDirectPara ? w.x1 : Math.min(cand.x1, cand.x0 + (w.bbox.x1 - border) / ocrScale);
+          const by1 = useDirectPara ? w.y1 : Math.min(cand.y1, cand.y0 + (w.bbox.y1 - border) / ocrScale);
+          if (bx1 <= bx0 || by1 <= by0) continue;
+          wx0 = Math.min(wx0, bx0);
+          wy0 = Math.min(wy0, by0);
+          wx1 = Math.max(wx1, bx1);
+          wy1 = Math.max(wy1, by1);
+          const wc = w.confidence ?? 60;
+          confSum += wc;
+          if (/[A-Za-z\u3040-\u30FF\u4E00-\u9FAF]/.test(w.text || '')) {
+            alphaConfSum += wc;
+            alphaWordCnt++;
+          }
+          wordBoxes.push({ x0: bx0, y0: by0, x1: bx1, y1: by1 });
+        }
+
+        if (!wordBoxes.length) continue;
+        const avgConf = alphaWordCnt > 0 ? (alphaConfSum / alphaWordCnt) : (confSum / finalWords.length);
+        const isJp = finalWords.some(function (w) { return /[\u3040-\u30FF\u4E00-\u9FAF]/.test(w.text); });
+        let rawText = finalWords.map(function (w) { return w.text.trim(); }).join(isJp ? '' : ' ')
+          .replace(/[|_=\[\]{}<>\\~^¢«»]+/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+
+        if (srcLangHint === 'eng') {
+          rawText = rawText.replace(/[\u3000-\u30FF\u4E00-\u9FAF]/g, '').replace(/\s+/g, ' ').trim();
+        }
+
+        // Page-number / chapter footer filter
+        if (cand.y0 > srcCtx.canvas.height * 0.90 && /^\s*(\d+\s*)?(chapter|page|ch\.?)\s*\d*\s*$/i.test(rawText)) {
+          continue;
+        }
+
+        if (!validateFinalBubbleText(rawText, avgConf, srcLangHint)) continue;
+
+        let outBubX0 = cand.x0, outBubY0 = cand.y0, outBubX1 = cand.x1, outBubY1 = cand.y1;
+        let outCoreX0 = cand.coreX0 ?? cand.x0, outCoreY0 = cand.coreY0 ?? cand.y0;
+        let outCoreX1 = cand.coreX1 ?? cand.x1, outCoreY1 = cand.coreY1 ?? cand.y1;
+        let outRowRuns = cand.rowRuns || null;
+
+        // Post-OCR Tight Mask Guard: eliminates white-shirt / hair leaks (e.g. "POW!" on page_14)
+        const textW = Math.max(12, wx1 - wx0);
+        const textH = Math.max(12, wy1 - wy0);
+        const bubW = cand.x1 - cand.x0;
+        const bubH = cand.y1 - cand.y0;
+        if (map && (bubH > textH * 2.1 + 36 || bubW > textW * 2.1 + 36)) {
+          const snapped = tightReSnapMaskToWords(wx0, wy0, wx1, wy1, cand, map, srcCtx.canvas.width, srcCtx.canvas.height);
+          if (snapped) {
+            outBubX0 = snapped.bubX0; outBubY0 = snapped.bubY0;
+            outBubX1 = snapped.bubX1; outBubY1 = snapped.bubY1;
+            outCoreX0 = snapped.coreX0; outCoreY0 = snapped.coreY0;
+            outCoreX1 = snapped.coreX1; outCoreY1 = snapped.coreY1;
+            outRowRuns = snapped.rowRuns;
+          }
+        }
+
+        validBlocks.push({
+          x0: wx0,
+          y0: wy0,
+          x1: wx1,
+          y1: wy1,
+          bubX0: outBubX0,
+          bubY0: outBubY0,
+          bubX1: outBubX1,
+          bubY1: outBubY1,
+          coreX0: outCoreX0,
+          coreY0: outCoreY0,
+          coreX1: outCoreX1,
+          coreY1: outCoreY1,
+          rowRuns: outRowRuns,
+          isFloating: Boolean(cand.isFloating),
+          wordBoxes: wordBoxes,
+          text: rawText,
+          isJp: isJapaneseText(rawText, srcLangHint)
+        });
+      }
+    } finally {
+      cropCanvas.width = 0;
+      cropCanvas.height = 0;
+    }
+
+    return validBlocks;
+  }
+
+  // =========================================================================
+  // 3A. MOZILLA BERGAMOT WASM v0.6.0 ENGINE (en-th 33.9MB + ja-en 52.2MB)
+  // =========================================================================
+  async function fetchCachedBinary(cacheName, urlOrUrls, onProgress) {
+    const urls = Array.isArray(urlOrUrls) ? urlOrUrls : [urlOrUrls];
+    const cacheKey = urls[0];
+
+    if (typeof caches !== 'undefined' && caches.open) {
+      try {
+        const cache = await caches.open(cacheName);
+        const cached = await cache.match(cacheKey);
+        if (cached && cached.ok) {
+          const buf = await cached.arrayBuffer();
+          if (onProgress) onProgress(buf.byteLength, buf.byteLength);
+          return buf;
+        }
+      } catch (_) {}
+    }
+
+    let resp = null;
+    let lastErr = null;
+    for (let i = 0; i < urls.length; i++) {
+      const u = urls[i];
+      try {
+        const opts = /^https?:\/\//i.test(u) ? { mode: 'cors' } : undefined;
+        const r = await fetch(u, opts);
+        if (r && r.ok) {
+          resp = r;
+          break;
+        }
+        lastErr = new Error('HTTP ' + (r ? r.status : 'ERR') + ' fetching ' + u.split('/').pop());
+      } catch (e) {
+        lastErr = e;
+      }
+    }
+    if (!resp) throw lastErr || new Error('Failed to fetch ' + cacheKey);
+
+    const total = parseInt(resp.headers.get('Content-Length') || '0', 10) || 0;
+    let buf;
+    if (resp.body && typeof resp.body.getReader === 'function') {
+      const reader = resp.body.getReader();
+      const chunks = [];
+      let loaded = 0;
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        chunks.push(value);
+        loaded += value.byteLength;
+        if (onProgress) onProgress(loaded, total || loaded);
+      }
+      const merged = new Uint8Array(loaded);
+      let off = 0;
+      for (let i = 0; i < chunks.length; i++) {
+        merged.set(chunks[i], off);
+        off += chunks[i].byteLength;
+      }
+      buf = merged.buffer;
+    } else {
+      buf = await resp.arrayBuffer();
+      if (onProgress) onProgress(buf.byteLength, buf.byteLength);
+    }
+
+    if (typeof caches !== 'undefined' && caches.open) {
+      try {
+        const cache = await caches.open(cacheName);
+        await cache.put(cacheKey, new Response(buf, {
+          status: 200,
+          headers: { 'Content-Type': 'application/octet-stream' }
+        }));
+      } catch (_) {}
+    }
+    return buf;
+  }
+
+  function buildBergamotYamlConfig() {
+    const cfg = {
+      'beam-size': '1',
+      'normalize': '1.0',
+      'word-penalty': '0',
+      'max-length-break': '128',
+      'mini-batch-words': '1024',
+      'workspace': '128',
+      'max-length-factor': '2.0',
+      'skip-cost': 'true',
+      'cpu-threads': '0',
+      'quiet': 'true',
+      'quiet-translation': 'true',
+      'gemm-precision': 'int8shiftAlphaAll',
+      'alignment': 'soft'
+    };
+    const indent = '            ';
+    let out = '\n';
+    for (const [k, v] of Object.entries(cfg)) {
+      out += indent + k + ': ' + v + '\n';
+    }
+    return out + indent;
+  }
+
+  async function ensureBergamotRuntime(source, origin) {
+    if (bergamotMod && bergamotService) return bergamotMod;
+    if (bergamotInitPromise) return bergamotInitPromise;
+
+    bergamotInitPromise = (async function () {
+      try {
+        if (typeof window.loadBergamot !== 'function') {
+          throw new Error('bergamot-translator.js not loaded');
+        }
+        post(source, origin, {
+          type: 'STATUS',
+          engine: 'translation',
+          status: 'LOADING',
+          detail: 'โหลด Bergamot WASM (4.7MB)'
+        });
+        const wasmBinary = await fetchCachedBinary(CONFIG.BERGAMOT_CACHE_NAME, CONFIG.BERGAMOT_WASM_URLS);
+        const mod = await new Promise(function (resolve, reject) {
+          let instance = null;
+          instance = window.loadBergamot({
+            INITIAL_MEMORY: 41943040,
+            wasmBinary: wasmBinary,
+            print: function () {},
+            printErr: function () {},
+            onAbort: function () {
+              reject(new Error('Bergamot WASM aborted'));
+            },
+            onRuntimeInitialized: async function () {
+              await Promise.resolve();
+              resolve(instance);
+            }
+          });
+        });
+        bergamotMod = mod;
+        bergamotService = new mod.BlockingService({ cacheSize: 0 });
+        return mod;
+      } catch (err) {
+        bergamotInitPromise = null;
+        throw err;
+      }
+    })();
+
+    return bergamotInitPromise;
+  }
+
+  async function ensureBergamotModel(pairKey, source, origin) {
+    if (bergamotModels.has(pairKey)) return bergamotModels.get(pairKey);
+    if (bergamotModelPromises.has(pairKey)) return bergamotModelPromises.get(pairKey);
+
+    const spec = CONFIG.BERGAMOT_MODELS[pairKey];
+    if (!spec) throw new Error('Unknown Bergamot model pair: ' + pairKey);
+
+    const p = (async function () {
+      try {
+        await releaseOcrWorkerRam(source, origin);
+        const mod = await ensureBergamotRuntime(source, origin);
+
+        const prog = {
+          model: { loaded: 0, total: 0 },
+          lex: { loaded: 0, total: 0 },
+          vocab: { loaded: 0, total: 0 }
+        };
+        let lastPostMs = 0;
+        const report = function (force) {
+          const now = Date.now();
+          if (!force && now - lastPostMs < 150) return;
+          lastPostMs = now;
+          const sumL = prog.model.loaded + prog.lex.loaded + prog.vocab.loaded;
+          const sumT = prog.model.total + prog.lex.total + prog.vocab.total;
+          const mbL = Math.round(sumL / 1048576);
+          const mbT = Math.max(spec.approxMB, Math.round(sumT / 1048576));
+          const pct = mbT > 0 ? Math.min(100, Math.round((sumL / (sumT || mbT * 1048576)) * 100)) : 0;
+          post(source, origin, {
+            type: 'STATUS',
+            engine: 'translation',
+            status: 'LOADING',
+            detail: spec.label + ' DL ' + mbL + '/' + mbT + 'MB (' + pct + '%)'
+          });
+        };
+
+        report(true);
+        const [modelBuf, lexBuf, vocabBuf] = await Promise.all([
+          fetchCachedBinary(CONFIG.BERGAMOT_CACHE_NAME, spec.model, function (l, t) { prog.model.loaded = l; prog.model.total = t; report(false); }),
+          fetchCachedBinary(CONFIG.BERGAMOT_CACHE_NAME, spec.lex, function (l, t) { prog.lex.loaded = l; prog.lex.total = t; report(false); }),
+          fetchCachedBinary(CONFIG.BERGAMOT_CACHE_NAME, spec.vocab, function (l, t) { prog.vocab.loaded = l; prog.vocab.total = t; report(false); })
+        ]);
+        report(true);
+
+        const allocAligned = function (buf, alignment) {
+          const mem = new mod.AlignedMemory(buf.byteLength, alignment);
+          mem.getByteArrayView().set(new Uint8Array(buf));
+          return mem;
+        };
+
+        const modelMem = allocAligned(modelBuf, 256);
+        const lexMem = allocAligned(lexBuf, 64);
+        const vocabMem = allocAligned(vocabBuf, 64);
+        const vocabList = new mod.AlignedMemoryList();
+        vocabList.push_back(vocabMem);
+
+        const yamlConfig = buildBergamotYamlConfig();
+        const model = new mod.TranslationModel(
+          spec.from,
+          spec.to,
+          yamlConfig,
+          modelMem,
+          lexMem,
+          vocabList,
+          null
+        );
+
+        const entry = { model, modelMem, lexMem, vocabMem, vocabList };
+        bergamotModels.set(pairKey, entry);
+        post(source, origin, { type: 'STATUS', engine: 'translation', status: 'READY', detail: spec.label });
+        return entry;
+      } catch (err) {
+        bergamotModelPromises.delete(pairKey);
+        post(source, origin, { type: 'STATUS', engine: 'translation', status: 'ERROR', detail: '' });
+        throw err;
+      }
+    })();
+
+    bergamotModelPromises.set(pairKey, p);
+    return p;
+  }
+
+  async function bergamotTranslateBatch(pairKey, texts, source, origin) {
+    if (!Array.isArray(texts) || texts.length === 0) return [];
+    const entry = await ensureBergamotModel(pairKey, source, origin);
+    const mod = bergamotMod;
+    const out = new Array(texts.length).fill('');
+    const idxMap = [];
+
+    const messages = new mod.VectorString();
+    const options = new mod.VectorResponseOptions();
+    let responses = null;
+
+    try {
+      for (let i = 0; i < texts.length; i++) {
+        const s = String(texts[i] || '').trim();
+        if (!s) continue;
+        messages.push_back(s);
+        options.push_back({ qualityScores: false, alignment: false, html: false });
+        idxMap.push(i);
+      }
+      if (messages.size() === 0) return out;
+
+      responses = bergamotService.translate(entry.model, messages, options);
+      for (let j = 0; j < idxMap.length; j++) {
+        const r = responses.get(j);
+        const translated = (r && typeof r.getTranslatedText === 'function') ? r.getTranslatedText() : '';
+        out[idxMap[j]] = translated;
+        if (r && typeof r.delete === 'function') {
+          try { r.delete(); } catch (_) {}
+        }
+      }
+      return out;
+    } finally {
+      if (responses && typeof responses.delete === 'function') {
+        try { responses.delete(); } catch (_) {}
+      }
+      if (messages && typeof messages.delete === 'function') {
+        try { messages.delete(); } catch (_) {}
+      }
+      if (options && typeof options.delete === 'function') {
+        try { options.delete(); } catch (_) {}
+      }
+    }
+  }
+
+  async function translateBlocksBergamot(blocks, source, origin, id, glossaryList, glossaryKey) {
+    await releaseOcrWorkerRam(source, origin);
+
+    // Pass 1: Batch JA -> EN pivot for any uncached Japanese blocks
+    const jpBlocks = blocks.filter(function (b) {
+      const ck = 'jp:' + glossaryKey + ':' + b.text;
+      return b.isJp && !textCache.has(ck);
+    });
+    if (jpBlocks.length > 0) {
+      post(source, origin, { type: 'STAGE', id: id, stage: 'TRANSLATION', detail: 'Bergamot JA→EN (' + jpBlocks.length + ' บอลลูน)' });
+      const jpTexts = jpBlocks.map(function (jb) { return jb.text; });
+      const enOuts = await bergamotTranslateBatch('ja-en', jpTexts, source, origin);
+      for (let i = 0; i < jpBlocks.length; i++) {
+        jpBlocks[i]._enPivot = cleanEnglishForMT(enOuts[i] || jpBlocks[i].text);
+      }
+    }
+
+    // Pass 2: Chunk + Glossary Protect + ONE batched EN -> TH call across the entire page
+    const pendingBlocks = [];
+    const flatTexts = [];
+    for (let i = 0; i < blocks.length; i++) {
+      const blk = blocks.at(i);
+      if (!blk.isJp && PURE_SFX_RE.test(blk.text)) {
+        blk.translated = blk.text.trim();
+        continue;
+      }
+      const cacheKey = (blk.isJp ? 'jp:' : 'en:') + glossaryKey + ':' + blk.text;
+      if (textCache.has(cacheKey)) {
+        blk.translated = textCache.get(cacheKey);
+        delete blk._enPivot;
+        continue;
+      }
+
+      const rawEn = blk.isJp ? (blk._enPivot || blk.text) : normalizeEnglishCase(blk.text);
+      const idiomEn = rewriteMangaIdioms(rawEn);
+      const chunks = chunkEnglishText(idiomEn, 180);
+      const chunkMetas = [];
+      for (let ci = 0; ci < chunks.length; ci++) {
+        const ch = chunks[ci];
+        const protectedChunk = protectGlossaryTerms(ch.text, glossaryList);
+        const flatIdx = flatTexts.length;
+        flatTexts.push(protectedChunk.text);
+        chunkMetas.push({ flatIdx, ch, protectedChunk });
+      }
+      pendingBlocks.push({ blk, cacheKey, chunkMetas });
+    }
+
+    if (flatTexts.length > 0) {
+      post(source, origin, { type: 'STAGE', id: id, stage: 'TRANSLATION', detail: 'Bergamot EN→TH (' + pendingBlocks.length + ' บอลลูน)' });
+      const thOuts = await bergamotTranslateBatch('en-th', flatTexts, source, origin);
+      for (let bi = 0; bi < pendingBlocks.length; bi++) {
+        const pb = pendingBlocks[bi];
+        let joined = '';
+        for (let ci = 0; ci < pb.chunkMetas.length; ci++) {
+          const cm = pb.chunkMetas[ci];
+          const rawPiece = cleanThaiText(thOuts[cm.flatIdx] || cm.ch.text) || cm.ch.text;
+          const piece = cm.protectedChunk.tokens.length > 0
+            ? restoreGlossaryTerms(rawPiece, cm.protectedChunk.tokens)
+            : rawPiece;
+          if (ci === 0) joined = piece;
+          else joined += (cm.ch.newlineBefore ? '\n' : ' ') + piece;
+        }
+        pb.blk.translated = joined.trim() || pb.blk.text;
+        setCache(pb.cacheKey, pb.blk.translated);
+        delete pb.blk._enPivot;
+      }
+    }
+  }
+
+  // =========================================================================
+  // 3B. FALLBACK MARIAN-MT ENGINE (@xenova/transformers@2.17.2 + ~112MB int8)
+  // =========================================================================
+  async function loadTransformersLib() {
+    if (tfMod) return tfMod;
+    tfMod = await import(CONFIG.TRANSFORMERS_CDN);
+    tfMod.env.allowLocalModels = false;
+    tfMod.env.useBrowserCache = true;
+    if (tfMod.env.backends && tfMod.env.backends.onnx && tfMod.env.backends.onnx.wasm) {
+      tfMod.env.backends.onnx.wasm.numThreads = 1;
+      tfMod.env.backends.onnx.wasm.proxy = false;
+    }
+    return tfMod;
+  }
+
+  async function ensureModelPipe(modelId, source, origin) {
+    if (activePipe && activeModelId === modelId) return activePipe;
+    if (pipePromise) {
+      await pipePromise.catch(function () {});
+      if (activePipe && activeModelId === modelId) return activePipe;
+    }
+
+    const shortName = modelId.split('/').pop();
+    post(source, origin, { type: 'STATUS', engine: 'translation', status: 'LOADING', detail: 'init ' + shortName });
+
+    pipePromise = (async function () {
+      try {
+        // Free OCR worker WASM heap first so ONNX gets unfragmented iPad Safari RAM
+        await releaseOcrWorkerRam(source, origin);
+
+        if (activePipe && typeof activePipe.dispose === 'function') {
+          try { await activePipe.dispose(); } catch (_) {}
+        }
+        activePipe = null;
+        activeModelId = '';
+
+        const transformers = await loadTransformersLib();
+        const fileMap = new Map();
+        let maxPct = 0;
+
+        const pipe = await transformers.pipeline('translation', modelId, {
+          quantized: true,
+          progress_callback: function (p) {
+            if (!p || !p.file) return;
+            const rec = fileMap.get(p.file) || { loaded: 0, total: 0 };
+            if (typeof p.loaded === 'number') rec.loaded = Math.max(rec.loaded, p.loaded);
+            if (typeof p.total === 'number' && p.total > 0) rec.total = p.total;
+            if (p.status === 'done' && rec.total > 0) rec.loaded = rec.total;
+            fileMap.set(p.file, rec);
+
+            let sumLoaded = 0, sumTotal = 0;
+            for (const v of fileMap.values()) {
+              sumLoaded += v.loaded;
+              sumTotal += v.total;
+            }
+            if (sumTotal > 0) {
+              const mbLoaded = Math.round(sumLoaded / 1048576);
+              const mbTotal = Math.round(sumTotal / 1048576);
+              maxPct = Math.max(maxPct, Math.min(100, Math.round((sumLoaded / sumTotal) * 100)));
+              post(source, origin, {
+                type: 'STATUS',
+                engine: 'translation',
+                status: 'LOADING',
+                detail: 'DL ' + mbLoaded + '/' + mbTotal + 'MB (' + maxPct + '%)'
+              });
+            }
+          }
+        });
+
+        activePipe = pipe;
+        activeModelId = modelId;
+        post(source, origin, { type: 'STATUS', engine: 'translation', status: 'READY', detail: '' });
+        return pipe;
+      } catch (err) {
+        pipePromise = null;
+        post(source, origin, { type: 'STATUS', engine: 'translation', status: 'ERROR', detail: '' });
+        throw err;
+      }
+    })();
+
+    return pipePromise;
+  }
+
+  function cleanEnglishForMT(text) {
+    let s = String(text || '');
+    s = s.replace(/[‘’]/g, "'").replace(/[“”]/g, '"').replace(/…/g, '...');
+    // Rejoin hyphenated comic line wraps (e.g. "NINOMIYA- SAN" -> "NINOMIYA-SAN")
+    s = s.replace(/([A-Za-z])-\s+([A-Za-z])/g, '$1$2');
+    // Fix common OCR ALL-CAPS glitches
+    s = s.replace(/[|l](?='(?:m|ve|ll|d|re)\b)/gi, 'I');
+    s = s.replace(/\bICANT\b/gi, "I CAN'T");
+    s = s.replace(/\bIAM\b/gi, 'I AM');
+    s = s.replace(/\bYOUVE\b/gi, "YOU'VE");
+    s = s.replace(/\bABIT\b/gi, 'A BIT');
+    s = s.replace(/\s+([.,!?;:])/g, '$1');
+    s = s.replace(/\s+/g, ' ').trim();
+    return s;
+  }
+
+  function normalizeEnglishCase(text) {
+    const cleaned = cleanEnglishForMT(text);
+    if (cleaned === cleaned.toUpperCase()) {
+      return cleaned.toLowerCase()
+        .replace(/(^\s*[a-z]|[.!?]\s+[a-z]|\bi\b(?=['\s.,!?]|$))/g, function (c) { return c.toUpperCase(); })
+        .replace(/\b(ok|tv|kg|km)\b/gi, function (c) { return c.toUpperCase(); });
+    }
+    return cleaned;
+  }
+
+  function cleanThaiText(text) {
+    let s = String(text || '').replace(/^>>[a-z_]+<<\s*/i, '').replace(/▁/g, ' ');
+    // Remove spaces before Thai combining vowels / tone marks
+    s = s.replace(/\s+([\u0E31\u0E34-\u0E3A\u0E47-\u0E4E])/g, '$1');
+    // Remove unnatural spaces between Thai characters output by MarianMT
+    for (let i = 0; i < 4; i++) {
+      s = s.replace(/([\u0E00-\u0E7F])\s+([\u0E00-\u0E7F])/g, '$1$2');
+    }
+    // Normalize ellipsis & punctuation spacing
+    s = s.replace(/\.{2,}/g, '...');
+    s = s.replace(/\s+([.!?…,;:)ๆ])/g, '$1');
+    s = s.replace(/([(])\s+/g, '$1');
+    // Collapse obvious MarianMT phrase loops (e.g. "ยืนยืน" -> "ยืน", repeated words)
+    s = s.replace(/([\u0E00-\u0E7F]{2,})\s*\1(?:\s*\1)+/g, '$1');
+    return s.replace(/\s{2,}/g, ' ').trim();
+  }
+
+  function setCache(key, val) {
+    if (textCache.size >= CONFIG.TEXT_CACHE_LIMIT) {
+      textCache.delete(textCache.keys().next().value);
+    }
+    textCache.set(key, val);
+  }
+
+  function extractTranslatedText(out, fallback) {
+    const first = Array.isArray(out) ? out.at(0) : out;
+    const raw = (first && first.translation_text) ? first.translation_text : fallback;
+    return cleanThaiText(raw || fallback) || fallback;
+  }
+
+  function chunkEnglishText(text, maxChunkLen) {
+    const maxLen = maxChunkLen || 150;
+    if (text.length <= maxLen - 20) return [{ text, newlineBefore: false }];
+    const parts = text.split(/(?<=[.!?])\s+|(?=\b[A-D]\.\s)/g).filter(Boolean);
+    const chunks = [];
+    let cur = '';
+    for (let i = 0; i < parts.length; i++) {
+      const pt = parts[i].trim();
+      if (!pt) continue;
+      const isChoice = /^[A-D]\.\s/.test(pt);
+      if (isChoice && cur) {
+        chunks.push({ text: cur, newlineBefore: false });
+        cur = pt;
+      } else if (cur && (cur.length + 1 + pt.length) > maxLen) {
+        chunks.push({ text: cur, newlineBefore: false });
+        cur = pt;
+      } else {
+        cur = cur ? (cur + ' ' + pt) : pt;
+      }
+    }
+    if (cur) chunks.push({ text: cur, newlineBefore: false });
+    for (let i = 1; i < chunks.length; i++) {
+      if (/^[A-D]\.\s/.test(chunks[i].text)) chunks[i].newlineBefore = true;
+    }
+    return chunks.length ? chunks : [{ text, newlineBefore: false }];
+  }
+
+  // =========================================================================
+  // 0B. V9 TERM, PROPER-NOUN & SLANG PRESERVATION ENGINE (MarianMT Companion)
+  // =========================================================================
+  const DEFAULT_PROTECTED_TERMS = [
+    'Action and Reaction', 'Tennis Racket', 'Equilibrium', 'Reactor', 'Reaction',
+    'Momentum', 'Velocity', 'Acceleration', 'Gravity', 'Friction', 'Inertia',
+    'Vector', 'Torque', 'Quantum', 'Photon', 'Plasma', 'Rollerblades', 'Racket',
+    'Slap', 'Blap', 'Pow', 'Shazam', 'Whiz', 'Click', 'Oof', 'Grrrr', 'Ace',
+    'Senpai', 'Sensei', 'Kouhai'
+  ];
+
+  const PURE_SFX_RE = /^[\s"'«»(]*((?:slap|blap|pow|shazam|whiz|click|bam|boom|crack|thud|smack|splash|grr+|argh+|ugh+|oof|hmm+|psst|shh+|whoosh|zap|clang|ping|bonk|fft|crunch|posh|tee-hee(?:-hee)?)[!?.…]*\s*)+["'»)]*$/i;
+
+  function rewriteMangaIdioms(text) {
+    return String(text || '')
+      .replace(/\bcan(?:'|’)t stand\b/gi, 'hate')
+      .replace(/\bscrew(?:ed|ing)? up\b/gi, 'mess up')
+      .replace(/\bdoesn(?:'|’)t make sense\b/gi, 'is not logical')
+      .replace(/\bmakes? no sense\b/gi, 'is not logical')
+      .replace(/\bcancel each other out\b/gi, 'offset each other')
+      .replace(/\bon our bodies\b/gi, 'on our physical body')
+      .replace(/\bthe loser\b/gi, 'the person who loses')
+      .replace(/\bclean up\b/gi, 'tidy up')
+      .replace(/\bcrap\b/gi, 'damn it')
+      .replace(/\boopsy-daisy\b/gi, 'whoops')
+      .replace(/\bby the way\b/gi, 'incidentally');
+  }
+
+  function formatPreservedTerm(raw) {
+    const s = raw.trim();
+    if (/^\d/.test(s)) return s.replace(/\s+/g, ' ').toLowerCase();
+    if (s === s.toUpperCase() && s.length > 2) {
+      return s.toLowerCase().replace(/(^|[\s-])([a-z])/g, function (_, p, c) { return p + c.toUpperCase(); })
+        .replace(/-(San|Kun|Chan|Sama|Sensei|Senpai)\b/g, function (m) { return m.toLowerCase(); });
+    }
+    return s;
+  }
+
+  function protectGlossaryTerms(text, customTerms) {
+    const termSet = new Map();
+    const addTerm = (t) => {
+      const clean = String(t || '').trim();
+      if (clean.length < 2) return;
+      termSet.set(clean.toLowerCase(), clean);
+    };
+    for (let i = 0; i < DEFAULT_PROTECTED_TERMS.length; i++) addTerm(DEFAULT_PROTECTED_TERMS[i]);
+    if (Array.isArray(customTerms)) {
+      for (let i = 0; i < customTerms.length; i++) addTerm(customTerms[i]);
+    }
+
+    const tokens = [];
+    let seq = 9901;
+    let out = String(text || '');
+
+    const stash = (match, preferredDisplay) => {
+      const key = String(seq++);
+      tokens.push({ token: key, original: preferredDisplay || formatPreservedTerm(match) });
+      return key;
+    };
+
+    // 1. Numeric units (e.g. "60 kg", "40 kg", "9.8 m/s")
+    out = out.replace(/\b\d+(?:\.\d+)?\s*(?:kg|g|mg|km|cm|mm|m\/s|km\/h|Hz)\b/gi, function (m) {
+      return stash(m, m.replace(/\s+/g, ' ').replace(/\bKG\b/gi, 'kg').replace(/\bKM\b/gi, 'km'));
+    });
+
+    // 2. Japanese honorific names (e.g. "Ninomiya-san", "Tanaka-sensei")
+    out = out.replace(/\b[A-Za-z][A-Za-z]{2,}-(?:san|kun|chan|sama|sensei|senpai)\b/gi, function (m) {
+      return stash(m, formatPreservedTerm(m));
+    });
+
+    // 3. Sorted glossary / technical terms (longest first so "Tennis Racket" beats "Racket")
+    const sorted = Array.from(termSet.values()).sort(function (a, b) { return b.length - a.length; });
+    for (let i = 0; i < sorted.length; i++) {
+      const term = sorted[i];
+      const esc = term.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+      const re = new RegExp('\\b' + esc + '\\b', 'gi');
+      out = out.replace(re, function (m) {
+        return stash(m, term);
+      });
+    }
+
+    return { text: out, tokens };
+  }
+
+  function restoreGlossaryTerms(thaiText, tokens) {
+    let s = String(thaiText || '');
+    for (let i = 0; i < tokens.length; i++) {
+      const tok = tokens[i];
+      const re = new RegExp('\\s*' + tok.token + '\\s*', 'g');
+      s = s.replace(re, ' ' + tok.original + ' ');
+    }
+    return cleanThaiText(s);
+  }
+
+  function parseGlossaryInput(raw) {
+    if (!raw) return [];
+    if (Array.isArray(raw)) return raw.map((x) => String(x || '').trim()).filter(Boolean);
+    return String(raw).split(/[,;\n]+/).map((x) => x.trim()).filter(Boolean);
+  }
+
+  async function translateBlocksCompact(blocks, source, origin, id, customGlossary) {
+    // Release Tesseract WASM worker before running translation to keep peak RAM minimal on 4GB iPad
+    await releaseOcrWorkerRam(source, origin);
+
+    const glossaryList = parseGlossaryInput(customGlossary);
+    const glossaryKey = glossaryList.join('|').toLowerCase();
+
+    try {
+      await translateBlocksBergamot(blocks, source, origin, id, glossaryList, glossaryKey);
+      return 'bergamot';
+    } catch (bergErr) {
+      console.warn('[MangaLens] Bergamot error, falling back to MarianMT:', bergErr);
+    }
+
+    const jpBlocks = blocks.filter(function (b) { return b.isJp && !textCache.has('jp:' + b.text); });
+
+    if (jpBlocks.length > 0) {
+      const jaPipe = await ensureModelPipe(CONFIG.MODEL_JA_EN, source, origin);
+      for (let i = 0; i < jpBlocks.length; i++) {
+        const jb = jpBlocks.at(i);
+        post(source, origin, { type: 'STAGE', id: id, stage: 'TRANSLATION', detail: 'JA→EN ' + (i + 1) + '/' + jpBlocks.length });
+        const out = await jaPipe(jb.text, { num_beams: 1, do_sample: false, max_new_tokens: 96 });
+        jb._enPivot = extractTranslatedText(out, jb.text);
+      }
+    }
+
+    const thPipe = await ensureModelPipe(CONFIG.MODEL_EN_TH, source, origin);
+    for (let i = 0; i < blocks.length; i++) {
+      const blk = blocks.at(i);
+
+      // Preserve pure comic SFX / slang bubbles verbatim (skip MarianMT)
+      if (!blk.isJp && PURE_SFX_RE.test(blk.text)) {
+        blk.translated = blk.text.trim();
+        continue;
+      }
+
+      const cacheKey = (blk.isJp ? 'jp:' : 'en:') + glossaryKey + ':' + blk.text;
+      if (textCache.has(cacheKey)) {
+        blk.translated = textCache.get(cacheKey);
+        continue;
+      }
+
+      post(source, origin, { type: 'STAGE', id: id, stage: 'TRANSLATION', detail: 'แปลไทย ' + (i + 1) + '/' + blocks.length });
+      const rawEn = blk.isJp ? (blk._enPivot || blk.text) : normalizeEnglishCase(blk.text);
+      const idiomEn = blk.isJp ? rawEn : rewriteMangaIdioms(rawEn);
+      const chunks = chunkEnglishText(idiomEn, 150);
+      let joined = '';
+
+      for (let ci = 0; ci < chunks.length; ci++) {
+        const ch = chunks[ci];
+        const protectedChunk = protectGlossaryTerms(ch.text, glossaryList);
+        const prompt = '>>tha<< ' + protectedChunk.text;
+        const maxTokens = Math.min(128, Math.max(32, Math.ceil(protectedChunk.text.length * 2.0)));
+        const out = await thPipe(prompt, {
+          num_beams: 1,
+          do_sample: false,
+          repetition_penalty: 1.15,
+          max_new_tokens: maxTokens
+        });
+        const rawPiece = extractTranslatedText(out, ch.text);
+        const piece = protectedChunk.tokens.length > 0
+          ? restoreGlossaryTerms(rawPiece, protectedChunk.tokens)
+          : rawPiece;
+        if (ci === 0) joined = piece;
+        else joined += (ch.newlineBefore ? '\n' : ' ') + piece;
+      }
+
+      blk.translated = joined.trim() || blk.text;
+      setCache(cacheKey, blk.translated);
+      delete blk._enPivot;
+    }
+    return 'marian-fallback';
+  }
+
+  // =========================================================================
+  // 0. V8 Kiuyha/Manga-Bubble-YOLO (yolo26n.onnx, 5.8MB) + MAGIC-WAND SNAPPING
+  // =========================================================================
+  async function ensureYoloSession(source, origin) {
+    if (yoloSession) return yoloSession;
+    if (yoloPromise) return yoloPromise;
+
+    yoloPromise = (async function () {
+      try {
+        if (!window.ort || !window.ort.InferenceSession) {
+          throw new Error('onnxruntime-web not loaded');
+        }
+        window.ort.env.wasm.wasmPaths = CONFIG.ORT_WASM_PATHS;
+        window.ort.env.wasm.numThreads = 1;
+        window.ort.env.wasm.proxy = false;
+
+        post(source, origin, { type: 'STATUS', engine: 'yolo', status: 'LOADING', detail: 'โหลด YOLO26n (5.8MB)' });
+
+        let modelBytes = null;
+        try {
+          if (typeof caches !== 'undefined' && caches.open) {
+            const cache = await caches.open(CONFIG.YOLO_CACHE_NAME);
+            const cached = await cache.match(CONFIG.YOLO_MODEL_URL);
+            if (cached && cached.ok) {
+              modelBytes = new Uint8Array(await cached.arrayBuffer());
+            } else {
+              const resp = await fetch(CONFIG.YOLO_MODEL_URL, { mode: 'cors' });
+              if (!resp.ok) throw new Error('HTTP ' + resp.status);
+              await cache.put(CONFIG.YOLO_MODEL_URL, resp.clone());
+              modelBytes = new Uint8Array(await resp.arrayBuffer());
+            }
+          }
+        } catch (_) {}
+
+        if (!modelBytes) {
+          const resp = await fetch(CONFIG.YOLO_MODEL_URL, { mode: 'cors' });
+          if (!resp.ok) throw new Error('YOLO fetch HTTP ' + resp.status);
+          modelBytes = new Uint8Array(await resp.arrayBuffer());
+        }
+
+        const session = await window.ort.InferenceSession.create(modelBytes, {
+          executionProviders: ['wasm'],
+          graphOptimizationLevel: 'all'
+        });
+        yoloSession = session;
+        post(source, origin, { type: 'STATUS', engine: 'yolo', status: 'READY', detail: '' });
+        return session;
+      } catch (err) {
+        yoloPromise = null;
+        post(source, origin, { type: 'STATUS', engine: 'yolo', status: 'ERROR', detail: '' });
+        throw err;
+      }
+    })();
+
+    return yoloPromise;
+  }
+
+  async function detectBubblesYolo(srcCtx, width, height, source, origin) {
+    const session = await ensureYoloSession(source, origin);
+    const S = CONFIG.YOLO_IMG_SIZE;
+    const scale = Math.min(S / width, S / height);
+    const newW = Math.max(1, Math.round(width * scale));
+    const newH = Math.max(1, Math.round(height * scale));
+    const padX = Math.floor((S - newW) / 2);
+    const padY = Math.floor((S - newH) / 2);
+
+    const lbCanvas = document.createElement('canvas');
+    lbCanvas.width = S;
+    lbCanvas.height = S;
+    let rgba;
+    try {
+      const lbCtx = lbCanvas.getContext('2d', { willReadFrequently: true });
+      lbCtx.fillStyle = '#727272';
+      lbCtx.fillRect(0, 0, S, S);
+      lbCtx.drawImage(srcCtx.canvas, 0, 0, width, height, padX, padY, newW, newH);
+      rgba = lbCtx.getImageData(0, 0, S, S).data;
+    } finally {
+      lbCanvas.width = 0;
+      lbCanvas.height = 0;
+    }
+
+    const plane = S * S;
+    const floatData = new Float32Array(3 * plane);
+    const inv255 = 1 / 255;
+    for (let i = 0, p = 0; p < plane; i += 4, p++) {
+      floatData[p] = rgba[i] * inv255;
+      floatData[plane + p] = rgba[i + 1] * inv255;
+      floatData[2 * plane + p] = rgba[i + 2] * inv255;
+    }
+
+    const inputName = (session.inputNames && session.inputNames[0]) || 'images';
+    const outName = (session.outputNames && session.outputNames[0]) || 'output0';
+    const tensor = new window.ort.Tensor('float32', floatData, [1, 3, S, S]);
+    let outMap;
+    try {
+      outMap = await session.run({ [inputName]: tensor });
+    } finally {
+      if (tensor && typeof tensor.dispose === 'function') {
+        try { tensor.dispose(); } catch (_) {}
+      }
+    }
+
+    const outTensor = outMap[outName] || outMap[Object.keys(outMap)[0]];
+    const dims = outTensor.dims || [1, 0, 6];
+    const nRows = dims[1] || 0;
+    const stride = dims[2] || 6;
+    const data = outTensor.data;
+
+    // Defensive check: detect normalized [0..1] vs pixel [0..S] coordinates
+    let maxCoord = 0;
+    for (let i = 0; i < nRows; i++) {
+      const off = i * stride;
+      if (data[off + 4] < CONFIG.YOLO_CONF) continue;
+      if (data[off + 2] > maxCoord) maxCoord = data[off + 2];
+      if (data[off + 3] > maxCoord) maxCoord = data[off + 3];
+    }
+    const coordScale = (maxCoord > 0 && maxCoord <= 2.0) ? S : 1.0;
+
+    const rawBoxes = [];
+    for (let i = 0; i < nRows; i++) {
+      const off = i * stride;
+      const score = data[off + 4];
+      if (score < CONFIG.YOLO_CONF) continue;
+      const x1 = data[off] * coordScale;
+      const y1 = data[off + 1] * coordScale;
+      const x2 = data[off + 2] * coordScale;
+      const y2 = data[off + 3] * coordScale;
+      const bx0 = Math.max(0, Math.floor((x1 - padX) / scale));
+      const by0 = Math.max(0, Math.floor((y1 - padY) / scale));
+      const bx1 = Math.min(width, Math.ceil((x2 - padX) / scale));
+      const by1 = Math.min(height, Math.ceil((y2 - padY) / scale));
+      if (bx1 - bx0 < 14 || by1 - by0 < 12) continue;
+      rawBoxes.push({ x0: bx0, y0: by0, x1: bx1, y1: by1, score });
+    }
+
+    if (outTensor && typeof outTensor.dispose === 'function') {
+      try { outTensor.dispose(); } catch (_) {}
+    }
+
+    // ComicTL containmentNMS(0.85) + Drop redundant outer boxes that wrap >= 2 already-kept inner bubbles
+    rawBoxes.sort(function (a, b) { return b.score - a.score; });
+    const kept = [];
+    for (let i = 0; i < rawBoxes.length; i++) {
+      const box = rawBoxes[i];
+      const boxArea = Math.max(1, (box.x1 - box.x0) * (box.y1 - box.y0));
+      let suppressed = false;
+      let innerContainedCount = 0;
+      for (let j = 0; j < kept.length; j++) {
+        const k = kept[j];
+        const kArea = Math.max(1, (k.x1 - k.x0) * (k.y1 - k.y0));
+        const ix0 = Math.max(box.x0, k.x0), iy0 = Math.max(box.y0, k.y0);
+        const ix1 = Math.min(box.x1, k.x1), iy1 = Math.min(box.y1, k.y1);
+        if (ix1 > ix0 && iy1 > iy0) {
+          const inter = (ix1 - ix0) * (iy1 - iy0);
+          if (inter / boxArea > 0.85) {
+            suppressed = true; break;
+          }
+          if (kArea < boxArea * 0.78 && inter / kArea > 0.75) {
+            innerContainedCount++;
+          }
+        }
+      }
+      if (!suppressed && innerContainedCount < 2) kept.push(box);
+    }
+
+    // Second pass: remove any earlier-kept outer box that wraps >= 2 later-kept inner boxes
+    const finalKept = kept.filter(function (outer, oi) {
+      const oArea = Math.max(1, (outer.x1 - outer.x0) * (outer.y1 - outer.y0));
+      let insideCnt = 0;
+      for (let ii = 0; ii < kept.length; ii++) {
+        if (ii === oi) continue;
+        const inner = kept[ii];
+        const iArea = Math.max(1, (inner.x1 - inner.x0) * (inner.y1 - inner.y0));
+        if (iArea >= oArea * 0.78) continue;
+        const ix0 = Math.max(outer.x0, inner.x0), iy0 = Math.max(outer.y0, inner.y0);
+        const ix1 = Math.min(outer.x1, inner.x1), iy1 = Math.min(outer.y1, inner.y1);
+        if (ix1 > ix0 && iy1 > iy0 && ((ix1 - ix0) * (iy1 - iy0)) / iArea > 0.75) {
+          insideCnt++;
+        }
+      }
+      return insideCnt < 2;
+    });
+
+    finalKept.sort(function (a, b) {
+      return Math.abs(a.y0 - b.y0) > 28 ? (a.y0 - b.y0) : (a.x0 - b.x0);
+    });
+    return finalKept;
+  }
+
+  function snapMagicWandToYoloBoxes(yoloBoxes, srcCtx, width, height) {
+    if (!yoloBoxes.length) return [];
+
+    const maxGrid = 760;
+    const gScale = Math.min(1, maxGrid / Math.max(width, height));
+    const gW = Math.max(32, Math.round(width * gScale));
+    const gH = Math.max(32, Math.round(height * gScale));
+
+    const gCanvas = document.createElement('canvas');
+    gCanvas.width = gW;
+    gCanvas.height = gH;
+    let rgba;
+    try {
+      const gCtx = gCanvas.getContext('2d', { willReadFrequently: true });
+      gCtx.drawImage(srcCtx.canvas, 0, 0, gW, gH);
+      rgba = gCtx.getImageData(0, 0, gW, gH).data;
+    } finally {
+      gCanvas.width = 0;
+      gCanvas.height = 0;
+    }
+
+    const total = gW * gH;
+    const luma = new Uint8Array(total);
+    for (let i = 0, p = 0; p < total; i += 4, p++) {
+      luma[p] = (rgba[i] * 77 + rgba[i + 1] * 150 + rgba[i + 2] * 29) >> 8;
+    }
+    const paperWhite = estimatePaperWhite(luma);
+    const whiteThr = Math.min(220, paperWhite - 24);
+    const nbThr = whiteThr - 12;
+
+    const whiteMask = new Uint8Array(total);
+    for (let y = 1; y < gH - 1; y++) {
+      const row = y * gW;
+      for (let x = 1; x < gW - 1; x++) {
+        const p = row + x;
+        if (luma[p] >= whiteThr) {
+          let nb = 0;
+          if (luma[p - 1] >= nbThr) nb++;
+          if (luma[p + 1] >= nbThr) nb++;
+          if (luma[p - gW] >= nbThr) nb++;
+          if (luma[p + gW] >= nbThr) nb++;
+          if (nb >= 2) whiteMask[p] = 1;
+        }
+      }
+    }
+
+    const invScale = 1 / gScale;
+    // Precompute inner cores of all YOLO boxes so adjacent bubbles never bleed into each other
+    const cores = yoloBoxes.map(function (b) {
+      const gx0 = b.x0 * gScale, gy0 = b.y0 * gScale;
+      const gx1 = b.x1 * gScale, gy1 = b.y1 * gScale;
+      const gw = gx1 - gx0, gh = gy1 - gy0;
+      return {
+        x0: gx0 + gw * 0.20,
+        y0: gy0 + gh * 0.20,
+        x1: gx1 - gw * 0.20,
+        y1: gy1 - gh * 0.20
+      };
+    });
+
+    const candidates = [];
+
+    for (let yi = 0; yi < yoloBoxes.length; yi++) {
+      const Y = yoloBoxes[yi];
+      const gx0 = Math.max(0, Math.floor(Y.x0 * gScale));
+      const gy0 = Math.max(0, Math.floor(Y.y0 * gScale));
+      const gx1 = Math.min(gW - 1, Math.ceil(Y.x1 * gScale));
+      const gy1 = Math.min(gH - 1, Math.ceil(Y.y1 * gScale));
+      // Adaptive box expansion (+4% X / +5% Y) so tight edge words like "WE'RE" are never clipped
+      const rawBw = gx1 - gx0 + 1, rawBh = gy1 - gy0 + 1;
+      const padX = Math.max(4, Math.round(rawBw * 0.04));
+      const padY = Math.max(4, Math.round(rawBh * 0.05));
+      const rx0 = Math.max(0, gx0 - padX);
+      const ry0 = Math.max(0, gy0 - padY);
+      const rx1 = Math.min(gW - 1, gx1 + padX);
+      const ry1 = Math.min(gH - 1, gy1 + padY);
+      const bw = rx1 - rx0 + 1;
+      const bh = ry1 - ry0 + 1;
+
+      const blocked = [];
+      for (let oi = 0; oi < yoloBoxes.length; oi++) {
+        if (oi === yi) continue;
+        const c = cores[oi];
+        if (c.x1 >= rx0 && c.x0 <= rx1 && c.y1 >= ry0 && c.y0 <= ry1) {
+          blocked.push(c);
+        }
+      }
+      const isBlocked = (gx, gy) => {
+        for (let bi = 0; bi < blocked.length; bi++) {
+          const c = blocked[bi];
+          if (gx >= c.x0 && gx <= c.x1 && gy >= c.y0 && gy <= c.y1) return true;
+        }
+        return false;
+      };
+
+      const localMask = new Uint8Array(bw * bh);
+      const q = new Int32Array(bw * bh);
+      let h = 0, t = 0;
+
+      // Seed from inner core of YOLO box first
+      const cx0 = Math.max(rx0, Math.floor(gx0 + (gx1 - gx0) * 0.12));
+      const cy0 = Math.max(ry0, Math.floor(gy0 + (gy1 - gy0) * 0.12));
+      const cx1 = Math.min(rx1, Math.ceil(gx1 - (gx1 - gx0) * 0.12));
+      const cy1 = Math.min(ry1, Math.ceil(gy1 - (gy1 - gy0) * 0.12));
+      for (let gy = cy0; gy <= cy1; gy++) {
+        for (let gx = cx0; gx <= cx1; gx++) {
+          const gp = gy * gW + gx;
+          if (whiteMask[gp]) {
+            const lp = (gy - ry0) * bw + (gx - rx0);
+            if (!localMask[lp]) { localMask[lp] = 1; q[t++] = lp; }
+          }
+        }
+      }
+      // Fallback to full YOLO box if inner core had very few white pixels
+      if (t < 20) {
+        for (let gy = gy0; gy <= gy1; gy++) {
+          for (let gx = gx0; gx <= gx1; gx++) {
+            const gp = gy * gW + gx;
+            if (whiteMask[gp] && !isBlocked(gx, gy)) {
+              const lp = (gy - ry0) * bw + (gx - rx0);
+              if (!localMask[lp]) { localMask[lp] = 1; q[t++] = lp; }
+            }
+          }
+        }
+      }
+
+      while (h < t) {
+        const cur = q[h++];
+        const ly = (cur / bw) | 0;
+        const lx = cur - ly * bw;
+        const gx = rx0 + lx, gy = ry0 + ly;
+        if (lx > 0 && !localMask[cur - 1] && whiteMask[gy * gW + gx - 1] && !isBlocked(gx - 1, gy)) {
+          localMask[cur - 1] = 1; q[t++] = cur - 1;
+        }
+        if (lx < bw - 1 && !localMask[cur + 1] && whiteMask[gy * gW + gx + 1] && !isBlocked(gx + 1, gy)) {
+          localMask[cur + 1] = 1; q[t++] = cur + 1;
+        }
+        if (ly > 0 && !localMask[cur - bw] && whiteMask[(gy - 1) * gW + gx] && !isBlocked(gx, gy - 1)) {
+          localMask[cur - bw] = 1; q[t++] = cur - bw;
+        }
+        if (ly < bh - 1 && !localMask[cur + bw] && whiteMask[(gy + 1) * gW + gx] && !isBlocked(gx, gy + 1)) {
+          localMask[cur + bw] = 1; q[t++] = cur + bw;
+        }
+      }
+
+      const { filled, area: filledArea } = fillInteriorHoles(localMask, bw, bh);
+      if (filledArea >= 60 && filledArea / Math.max(1, bw * bh) >= 0.14) {
+        const runMask = erodeMask4(filled, bw, bh, 1);
+        let hasAny = false;
+        for (let i = 0; i < runMask.length; i++) if (runMask[i]) { hasAny = true; break; }
+        const { rowRuns, coreMinX, coreMaxX, coreMinY, coreMaxY } =
+          buildRowRunsAndCore(hasAny ? runMask : filled, rx0, ry0, bw, bh, 64);
+
+        candidates.push({
+          x0: Math.max(0, Math.floor(rx0 * invScale)),
+          y0: Math.max(0, Math.floor(ry0 * invScale)),
+          x1: Math.min(width, Math.ceil((rx1 + 1) * invScale)),
+          y1: Math.min(height, Math.ceil((ry1 + 1) * invScale)),
+          coreX0: Math.max(0, Math.floor(coreMinX * invScale)),
+          coreY0: Math.max(0, Math.floor(coreMinY * invScale)),
+          coreX1: Math.min(width, Math.ceil((coreMaxX + 1) * invScale)),
+          coreY1: Math.min(height, Math.ceil((coreMaxY + 1) * invScale)),
+          rowRuns,
+          bubbleId: -1,
+          isFloating: false,
+          yoloScore: Y.score
+        });
+      } else {
+        candidates.push({
+          x0: Y.x0, y0: Y.y0, x1: Y.x1, y1: Y.y1,
+          coreX0: Y.x0, coreY0: Y.y0, coreX1: Y.x1, coreY1: Y.y1,
+          rowRuns: null,
+          bubbleId: -1,
+          isFloating: true,
+          yoloScore: Y.score
+        });
+      }
+    }
+
+    return candidates;
+  }
+
+  // =========================================================================
+  // 0C. V9 PADDLEOCR ONNX ENGLISH (Kiuyha/paddleocr-onnx, 7.8MB, opset 14)
+  //     Ported from kiuyha/ComicTL using standard <canvas> (100% iPad Safari safe)
+  // =========================================================================
+  const PADDLE_EN_CHARS = ["0", "1", "2", "3", "4", "5", "6", "7", "8", "9", "A", "B", "C", "D", "E", "F", "G", "H", "I", "J", "K", "L", "M", "N", "O", "P", "Q", "R", "S", "T", "U", "V", "W", "X", "Y", "Z", "a", "b", "c", "d", "e", "f", "g", "h", "i", "j", "k", "l", "m", "n", "o", "p", "q", "r", "s", "t", "u", "v", "w", "x", "y", "z", "!", "\"", "#", "$", "%", "&", "'", "(", ")", "*", "+", ",", "-", ".", "/", ":", ";", "<", "=", ">", "?", "@", "[", "\\", "]", "_", "`", "{", "|", "}", "^", "~", "\u00a9", "\u00ae", "\u2109", "\u2116", "\u2126", "\u212e", "\u2122", "\u2206", "\u2713", "\u2714", "\u2717", "\u2718", "\u2715", "\u2611", "\u2612", "\u25cf", "\u25aa", "\u25ab", "\u25fc", "\u25b6", "\u25c0", "\u2b06", "\u00a4", "\u00a6", "\u00a7", "\u00a8", "\u00aa", "\u00ab", "\u00ac", "\u00af", "\u00b0", "\u00b2", "\u00b3", "\u00b4", "\u00b5", "\u00b6", "\u00b8", "\u00b9", "\u00ba", "\u00bb", "\u00bc", "\u00bd", "\u00be", "\u00bf", "\u00d7", "\u2010", "\u2011", "\u2012", "\u2014", "\u2015", "\u2016", "\u2017", "\u2018", "\u2019", "\u201a", "\u201b", "\u201c", "\u201d", "\u201e", "\u201f", "\u2020", "\u2021", "\u2023", "\u2024", "\u2026", "\u2027", "\u2030", "\u2034", "\u2035", "\u2036", "\u2037", "\u2038", "\u2039", "\u203a", "\u203b", "\u203c", "\u203d", "\u203e", "\u2212", "\u20a4", "\u20a1", "\u20b9", "\u20bd", "\u20b4", "\u20bf", "\u00a2", "\u20ac", "\u00a3", "\u00a5", "\u2160", "\u2161", "\u2162", "\u2163", "\u2164", "\u2165", "\u2166", "\u2167", "\u2168", "\u2169", "\u216a", "\u216b", "\u2170", "\u2171", "\u2172", "\u2173", "\u2174", "\u2175", "\u2176", "\u2177", "\u2178", "\u2179", "\u217a", "\u217b", "\u2780", "\u2781", "\u2782", "\u2783", "\u2784", "\u2785", "\u2786", "\u2787", "\u2788", "\u2789", "\u278a", "\u278b", "\u278c", "\u278d", "\u278e", "\u278f", "\u2790", "\u2791", "\u2792", "\u2793", "\u2776", "\u2777", "\u2778", "\u2779", "\u277a", "\u277b", "\u277c", "\u277d", "\u277e", "\u277f", "\u2460", "\u2461", "\u2462", "\u2463", "\u2464", "\u2465", "\u2466", "\u2467", "\u2468", "\u2469", "\u2191", "\u2192", "\u2193", "\u2195", "\u2190", "\u2194", "\u21d2", "\u21d0", "\u21d4", "\u2200", "\u2203", "\u2204", "\u2234", "\u2235", "\u221d", "\u221e", "\u2229", "\u222a", "\u2202", "\u222b", "\u222c", "\u222d", "\u222e", "\u222f", "\u2230", "\u2211", "\u220f", "\u221a", "\u221b", "\u221c", "\u2231", "\u2232", "\u2233", "\u2236", "\u2237", "\u223c", "\u2216", "\u2217", "\u2248", "\u2260", "\u2261", "\u2264", "\u2265", "\u2282", "\u2283", "\u22a5", "\u22be", "\u22bf", "\u25a1", "\u2225", "\u220b", "\u0192", "\u2032", "\u2033", "\u00c0", "\u00c1", "\u00c2", "\u00c3", "\u00c4", "\u00c5", "\u00c6", "\u00c7", "\u00c8", "\u00c9", "\u00ca", "\u00cb", "\u00cc", "\u00cd", "\u00ce", "\u00cf", "\u00d0", "\u00d1", "\u00d2", "\u00d3", "\u00d4", "\u00d5", "\u00d6", "\u00d8", "\u00d9", "\u00da", "\u00db", "\u00dc", "\u00dd", "\u00de", "\u00e0", "\u00e1", "\u00e2", "\u00e3", "\u00e4", "\u00e5", "\u00e6", "\u00e7", "\u00e8", "\u00e9", "\u00ea", "\u00eb", "\u00ec", "\u00ed", "\u00ee", "\u00ef", "\u00f0", "\u00f1", "\u00f2", "\u00f3", "\u00f4", "\u00f5", "\u00f6", "\u00f8", "\u00f9", "\u00fa", "\u00fb", "\u00fc", "\u00fd", "\u00fe", "\u00ff", "\u0391", "\u0392", "\u0393", "\u0394", "\u0395", "\u0396", "\u0397", "\u0398", "\u0399", "\u039a", "\u039b", "\u039c", "\u039d", "\u039e", "\u039f", "\u03a0", "\u03a1", "\u03a3", "\u03a4", "\u03a5", "\u03a6", "\u03a7", "\u03a8", "\u03a9", "\u03b1", "\u03b2", "\u03b3", "\u03b4", "\u03b5", "\u03b6", "\u03b7", "\u03b8", "\u03b9", "\u03ba", "\u03bb", "\u03bc", "\u03bd", "\u03be", "\u03bf", "\u03c0", "\u03c1", "\u03c3", "\u03c2", "\u03c4", "\u03c5", "\u03c6", "\u03c7", "\u03c8", "\u03c9", "\u212b", "\u210f", "\u2300", "\u237a", "\u2375", "\ud835\udc62", "\ud835\udf13", "\u0966", "\u2025", "\ufe3d", "\ufe65", "\u2022", "\u00f7", "\u2215", "\u2219", "\u22c5", "\u00b7", "\u00b1", "\u2213", "\u221f", "\u2220", "\u2221", "\u2222", "\u2127", "\u263a"];
+  const PADDLE_EN_CHARSET = ['blank', ...PADDLE_EN_CHARS, ' ']; // 438 entries
+
+  async function ensurePaddleEnSession(source, origin) {
+    if (paddleEnSession) return paddleEnSession;
+    if (paddleEnPromise) return paddleEnPromise;
+
+    paddleEnPromise = (async function () {
+      try {
+        if (!window.ort || !window.ort.InferenceSession) {
+          throw new Error('onnxruntime-web not loaded');
+        }
+        window.ort.env.wasm.wasmPaths = CONFIG.ORT_WASM_PATHS;
+        window.ort.env.wasm.numThreads = 1;
+        window.ort.env.wasm.proxy = false;
+
+        post(source, origin, { type: 'STATUS', engine: 'ocr', status: 'LOADING', detail: 'โหลด PaddleOCR EN (7.8MB)' });
+
+        let modelBytes = null;
+        try {
+          if (typeof caches !== 'undefined' && caches.open) {
+            const cache = await caches.open(CONFIG.PADDLE_CACHE_NAME);
+            const cached = await cache.match(CONFIG.PADDLE_EN_REC_URL);
+            if (cached && cached.ok) {
+              modelBytes = new Uint8Array(await cached.arrayBuffer());
+            } else {
+              const resp = await fetch(CONFIG.PADDLE_EN_REC_URL, { mode: 'cors' });
+              if (!resp.ok) throw new Error('HTTP ' + resp.status);
+              await cache.put(CONFIG.PADDLE_EN_REC_URL, resp.clone());
+              modelBytes = new Uint8Array(await resp.arrayBuffer());
+            }
+          }
+        } catch (_) {}
+
+        if (!modelBytes) {
+          const resp = await fetch(CONFIG.PADDLE_EN_REC_URL, { mode: 'cors' });
+          if (!resp.ok) throw new Error('PaddleOCR fetch HTTP ' + resp.status);
+          modelBytes = new Uint8Array(await resp.arrayBuffer());
+        }
+
+        const session = await window.ort.InferenceSession.create(modelBytes, {
+          executionProviders: ['wasm'],
+          graphOptimizationLevel: 'all'
+        });
+        paddleEnSession = session;
+        post(source, origin, { type: 'STATUS', engine: 'ocr', status: 'READY', detail: '' });
+        return session;
+      } catch (err) {
+        paddleEnPromise = null;
+        post(source, origin, { type: 'STATUS', engine: 'ocr', status: 'ERROR', detail: '' });
+        throw err;
+      }
+    })();
+
+    return paddleEnPromise;
+  }
+
+  function paddleNormalizePolarity(imageData) {
+    const w = imageData.width, h = imageData.height, d = imageData.data;
+    let rSum = 0, gSum = 0, bSum = 0, lSum = 0, cnt = 0;
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        if (x === 0 || x === w - 1 || y === 0 || y === h - 1) {
+          const i = (y * w + x) * 4;
+          rSum += d[i]; gSum += d[i + 1]; bSum += d[i + 2];
+          lSum += 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+          cnt++;
+        }
+      }
+    }
+    const avgLum = lSum / Math.max(1, cnt);
+    const bgColor = [Math.round(rSum / Math.max(1, cnt)), Math.round(gSum / Math.max(1, cnt)), Math.round(bSum / Math.max(1, cnt))];
+    const isDark = avgLum < 128;
+    if (isDark) {
+      for (let i = 0; i < d.length; i += 4) {
+        d[i] = 255 - d[i];
+        d[i + 1] = 255 - d[i + 1];
+        d[i + 2] = 255 - d[i + 2];
+      }
+    }
+    return { imageData, isDark, bgColor };
+  }
+
+  function paddlePadImage(imageData, pad) {
+    const p = pad || 4;
+    const tw = imageData.width + p * 2;
+    const th = imageData.height + p * 2;
+    const cv = document.createElement('canvas');
+    cv.width = tw; cv.height = th;
+    const ctx = cv.getContext('2d', { willReadFrequently: true });
+    ctx.fillStyle = '#ffffff';
+    ctx.fillRect(0, 0, tw, th);
+    const tmp = document.createElement('canvas');
+    tmp.width = imageData.width; tmp.height = imageData.height;
+    tmp.getContext('2d').putImageData(imageData, 0, 0);
+    ctx.drawImage(tmp, p, p);
+    const out = ctx.getImageData(0, 0, tw, th);
+    tmp.width = 0; tmp.height = 0;
+    cv.width = 0; cv.height = 0;
+    return out;
+  }
+
+  function paddleBoostContrast(imageData) {
+    const d = new Uint8ClampedArray(imageData.data);
+    for (let i = 0; i < d.length; i += 4) {
+      const lum = 0.299 * d[i] + 0.587 * d[i + 1] + 0.114 * d[i + 2];
+      const mult = lum < 150 ? 0.70 : 1.30;
+      d[i] = Math.min(255, Math.max(0, d[i] * mult));
+      d[i + 1] = Math.min(255, Math.max(0, d[i + 1] * mult));
+      d[i + 2] = Math.min(255, Math.max(0, d[i + 2] * mult));
+    }
+    return new ImageData(d, imageData.width, imageData.height);
+  }
+
+  // ComicTL line slicer upgraded with horizontal ink trimming per line!
+  function paddleSliceLines(imageData, padOffset) {
+    const w = imageData.width, h = imageData.height, d = imageData.data;
+    const gray = new Uint8Array(w * h);
+    for (let y = 0; y < h; y++) {
+      const rOff = y * w;
+      for (let x = 0; x < w; x++) {
+        const i = (rOff + x) * 4;
+        gray[rOff + x] = (d[i] * 77 + d[i + 1] * 150 + d[i + 2] * 29) >> 8;
+      }
+    }
+    const sorted = new Uint8Array(gray).sort();
+    const inkB = sorted[Math.floor(sorted.length * 0.05)];
+    const edgeSamples = [];
+    for (let x = 0; x < w; x++) { edgeSamples.push(gray[x]); edgeSamples.push(gray[(h - 1) * w + x]); }
+    for (let y = 0; y < h; y++) { edgeSamples.push(gray[y * w]); edgeSamples.push(gray[y * w + (w - 1)]); }
+    edgeSamples.sort(function (a, b) { return a - b; });
+    const bgB = edgeSamples[Math.floor(edgeSamples.length * 0.75)] ?? 255;
+    const thr = inkB + (bgB - inkB) * 0.40;
+
+    const rowCnt = new Int32Array(h);
+    for (let y = 0; y < h; y++) {
+      const rOff = y * w;
+      let c = 0;
+      for (let x = 0; x < w; x++) if (gray[rOff + x] < thr) c++;
+      rowCnt[y] = c;
+    }
+
+    const pxThr = Math.max(3, w * 0.02);
+    const minLineH = Math.max(5, Math.floor(h * 0.05));
+    const PAD = 3;
+    const lines = [];
+    let inLine = false, lineStart = 0, confirm = 0, pendingStart = -1;
+
+    const pushLine = (y0, y1) => {
+      const sy0 = Math.max(0, y0 - PAD);
+      const sy1 = Math.min(h, y1 + PAD);
+      if (sy1 - sy0 < minLineH) return;
+      // Horizontal ink trim so centered short lines (e.g. REACTION., YOU?) are never squished
+      let lx0 = w, lx1 = -1;
+      for (let y = sy0; y < sy1; y++) {
+        const rOff = y * w;
+        for (let x = 0; x < w; x++) {
+          if (gray[rOff + x] < thr) {
+            if (x < lx0) lx0 = x;
+            if (x > lx1) lx1 = x;
+          }
+        }
+      }
+      if (lx1 < lx0) { lx0 = 0; lx1 = w - 1; }
+      const sx0 = Math.max(0, lx0 - 5);
+      const sx1 = Math.min(w, lx1 + 6);
+      const sw = sx1 - sx0, sh = sy1 - sy0;
+      if (sw < 4 || sh < 4) return;
+      const out = new Uint8ClampedArray(sw * sh * 4);
+      for (let ry = 0; ry < sh; ry++) {
+        const srcStart = ((sy0 + ry) * w + sx0) * 4;
+        out.set(d.subarray(srcStart, srcStart + sw * 4), ry * sw * 4);
+      }
+      lines.push({
+        imageData: new ImageData(out, sw, sh),
+        relX0: sx0 - padOffset,
+        relY0: sy0 - padOffset,
+        relX1: sx1 - padOffset,
+        relY1: sy1 - padOffset
+      });
+    };
+
+    for (let y = 0; y <= h; y++) {
+      const isText = y < h && rowCnt[y] > pxThr;
+      if (isText) {
+        if (!inLine) {
+          if (pendingStart === -1) pendingStart = y;
+          confirm++;
+          if (confirm >= 2) { inLine = true; lineStart = pendingStart; }
+        }
+      } else {
+        if (inLine) {
+          inLine = false;
+          pushLine(lineStart, y);
+        }
+        pendingStart = -1;
+        confirm = 0;
+      }
+    }
+    if (!lines.length) {
+      lines.push({ imageData, relX0: 0, relY0: 0, relX1: w - padOffset * 2, relY1: h - padOffset * 2 });
+    }
+    return lines;
+  }
+
+  function paddlePreprocessCrop(crop, targetW, recH) {
+    const ratio = crop.width / Math.max(1, crop.height);
+    const scaledW = Math.min(targetW, Math.max(4, Math.ceil(recH * ratio)));
+
+    const srcCv = document.createElement('canvas');
+    srcCv.width = crop.width; srcCv.height = crop.height;
+    srcCv.getContext('2d').putImageData(crop, 0, 0);
+
+    let workCv = srcCv;
+    let tmpUp = null;
+    if (crop.height < recH) {
+      tmpUp = document.createElement('canvas');
+      tmpUp.width = Math.max(4, Math.round(scaledW * 2));
+      tmpUp.height = recH * 2;
+      const uCtx = tmpUp.getContext('2d');
+      uCtx.imageSmoothingEnabled = false;
+      uCtx.drawImage(srcCv, 0, 0, crop.width, crop.height, 0, 0, tmpUp.width, tmpUp.height);
+      workCv = tmpUp;
+    }
+
+    const resCv = document.createElement('canvas');
+    resCv.width = scaledW; resCv.height = recH;
+    const rCtx = resCv.getContext('2d', { willReadFrequently: true });
+    rCtx.imageSmoothingEnabled = true;
+    rCtx.imageSmoothingQuality = 'high';
+    rCtx.drawImage(workCv, 0, 0, workCv.width, workCv.height, 0, 0, scaledW, recH);
+    const raw = rCtx.getImageData(0, 0, scaledW, recH).data;
+
+    srcCv.width = 0; srcCv.height = 0;
+    if (tmpUp) { tmpUp.width = 0; tmpUp.height = 0; }
+    resCv.width = 0; resCv.height = 0;
+
+    const plane = recH * targetW;
+    const buf = new Float32Array(3 * plane);
+    for (let row = 0; row < recH; row++) {
+      for (let col = 0; col < scaledW; col++) {
+        const sIdx = (row * scaledW + col) * 4;
+        const dIdx = row * targetW + col;
+        buf[dIdx] = (raw[sIdx] / 255 - 0.5) / 0.5;
+        buf[plane + dIdx] = (raw[sIdx + 1] / 255 - 0.5) / 0.5;
+        buf[2 * plane + dIdx] = (raw[sIdx + 2] / 255 - 0.5) / 0.5;
+      }
+    }
+    return buf;
+  }
+
+  function paddleCtcDecode(logits, numChars) {
+    const T = Math.floor(logits.length / numChars);
+    const chars = [];
+    const probs = [];
+    let prev = -1;
+    for (let t = 0; t < T; t++) {
+      const off = t * numChars;
+      let bestIdx = 0, bestP = -Infinity;
+      for (let c = 0; c < numChars; c++) {
+        const v = logits[off + c];
+        if (v > bestP) { bestP = v; bestIdx = c; }
+      }
+      if (bestIdx !== 0 && bestIdx !== prev) {
+        chars.push(PADDLE_EN_CHARSET[bestIdx] ?? '');
+        probs.push(bestP);
+      }
+      prev = bestIdx;
+    }
+    const text = chars.join('');
+    const conf = probs.length > 0 ? probs.reduce((a, b) => a + b, 0) / probs.length : 0;
+    return { text, confidence: conf };
+  }
+
+  async function paddleRunBatches(session, crops, recH, batchSize) {
+    const out = [];
+    const inputName = (session.inputNames && session.inputNames[0]) || 'x';
+    const outName = (session.outputNames && session.outputNames[0]) || 'fetch_name_0';
+
+    for (let start = 0; start < crops.length; start += batchSize) {
+      const batch = crops.slice(start, Math.min(crops.length, start + batchSize));
+      let maxRatio = 1;
+      for (let i = 0; i < batch.length; i++) {
+        const r = batch[i].imageData.width / Math.max(1, batch[i].imageData.height);
+        if (r > maxRatio) maxRatio = r;
+      }
+      const targetW = Math.min(960, Math.max(16, Math.ceil(recH * maxRatio)));
+      const N = batch.length;
+      const sliceSize = 3 * recH * targetW;
+      const batchBuf = new Float32Array(N * sliceSize);
+      for (let i = 0; i < N; i++) {
+        batchBuf.set(paddlePreprocessCrop(batch[i].imageData, targetW, recH), i * sliceSize);
+      }
+
+      const tensor = new window.ort.Tensor('float32', batchBuf, [N, 3, recH, targetW]);
+      let outMap;
+      try {
+        outMap = await session.run({ [inputName]: tensor });
+      } finally {
+        if (tensor && typeof tensor.dispose === 'function') {
+          try { tensor.dispose(); } catch (_) {}
+        }
+      }
+      const outTensor = outMap[outName] || outMap[Object.keys(outMap)[0]];
+      const dims = outTensor.dims;
+      const T = dims[1], C = dims[2];
+      const data = outTensor.data;
+      for (let i = 0; i < N; i++) {
+        const slice = data.subarray(i * T * C, (i + 1) * T * C);
+        const dec = paddleCtcDecode(slice, C);
+        out.push({ item: batch[i], text: dec.text.trim(), confidence: dec.confidence });
+      }
+      if (outTensor && typeof outTensor.dispose === 'function') {
+        try { outTensor.dispose(); } catch (_) {}
+      }
+    }
+    return out;
+  }
+
+  function stitchPaddleLines(entries, minConf) {
+    let text = '';
+    let confSum = 0, count = 0;
+    const boxes = [];
+    for (let i = 0; i < entries.length; i++) {
+      const e = entries[i];
+      const t = (e.text || '').trim();
+      if (!t || e.confidence < minConf) continue;
+      if (t.length <= 4 && e.confidence < Math.min(0.72, minConf + 0.12) && !PURE_SFX_RE.test(t) && !VALID_SHORT_WORDS.has(t.toLowerCase())) continue;
+
+      if (text.endsWith('-')) {
+        // Keep hyphen for honorifics like NINOMIYA- + SAN; rejoin normal word breaks
+        if (/^(?:san|kun|chan|sama|sensei|senpai)/i.test(t)) text += t;
+        else text = text.slice(0, -1) + t;
+      } else {
+        text += (text ? ' ' : '') + t;
+      }
+      confSum += e.confidence;
+      count++;
+      boxes.push(e.item);
+    }
+    return { text: text.trim(), avgConf: count > 0 ? confSum / count : 0, count, boxes };
+  }
+
+  async function recognizeBubblesPaddleEn(srcCtx, candidates, source, origin, id) {
+    if (!candidates.length) return [];
+    const session = await ensurePaddleEnSession(source, origin);
+    const cropCv = document.createElement('canvas');
+    const cropCtx = cropCv.getContext('2d', { willReadFrequently: true });
+    const allCrops = [];
+    const candMeta = [];
+
+    try {
+      for (let i = 0; i < candidates.length; i++) {
+        const cand = candidates[i];
+        const cw = Math.max(1, cand.x1 - cand.x0);
+        const ch = Math.max(1, cand.y1 - cand.y0);
+        if (cw < 14 || ch < 12) { candMeta.push(null); continue; }
+
+        post(source, origin, { type: 'STAGE', id: id, stage: 'OCR', detail: 'PaddleOCR ' + (i + 1) + '/' + candidates.length });
+
+        cropCv.width = cw; cropCv.height = ch;
+        cropCtx.drawImage(srcCtx.canvas, cand.x0, cand.y0, cw, ch, 0, 0, cw, ch);
+
+        const rawId = cropCtx.getImageData(0, 0, cw, ch);
+        const norm = paddleNormalizePolarity(rawId);
+        // Mask outside exact rowRuns BEFORE line slicing so curved/spiky outlines never pollute projections!
+        // Skip rowRuns masking for very wide short boxes (e.g. physics quiz prompt) so small edge text is kept.
+        if (cand.rowRuns && cand.rowRuns.length > 0 && !norm.isDark && cw <= ch * 4.5) {
+          const d = norm.imageData.data;
+          const nRows = cand.rowRuns.length;
+          for (let y = 0; y < ch; y++) {
+            const rIdx = Math.min(nRows - 1, Math.floor((y / ch) * nRows));
+            const runs = cand.rowRuns[rIdx];
+            const rowOff = y * cw;
+            for (let x = 0; x < cw; x++) {
+              let inside = false;
+              if (runs) {
+                for (let ri = 0; ri < runs.length; ri++) {
+                  if (x >= Math.floor(runs[ri][0] * cw) && x <= Math.ceil(runs[ri][1] * cw)) { inside = true; break; }
+                }
+              }
+              if (!inside) {
+                const p = (rowOff + x) * 4;
+                d[p] = 255; d[p + 1] = 255; d[p + 2] = 255; d[p + 3] = 255;
+              }
+            }
+          }
+        }
+
+        const padded = paddlePadImage(norm.imageData, 4);
+        const isSmall = ch < 52 || cw < 60;
+        const lines = isSmall
+          ? [{ imageData: padded, relX0: 0, relY0: 0, relX1: cw, relY1: ch }]
+          : paddleSliceLines(padded, 4);
+
+        candMeta.push({ cand, norm, padded, isSmall });
+        for (let li = 0; li < lines.length; li++) {
+          allCrops.push({ candIdx: i, ...lines[li] });
+        }
+      }
+    } finally {
+      cropCv.width = 0; cropCv.height = 0;
+    }
+
+    const batchRes = await paddleRunBatches(session, allCrops, CONFIG.PADDLE_REC_H, CONFIG.PADDLE_BATCH_SIZE);
+    const grouped = Array.from({ length: candidates.length }, () => []);
+    for (let i = 0; i < batchRes.length; i++) {
+      grouped[batchRes[i].item.candIdx].push(batchRes[i]);
+    }
+
+    const retryIndices = [];
+    const stitched = [];
+    for (let i = 0; i < candidates.length; i++) {
+      if (!candMeta[i]) { stitched.push(null); continue; }
+      const st = stitchPaddleLines(grouped[i], CONFIG.PADDLE_MIN_CONF);
+      stitched.push(st);
+      if (st.count === 0) retryIndices.push(i);
+    }
+
+    // ComicTL boostContrast retry pass for any bubble that came back empty
+    if (retryIndices.length > 0) {
+      const retryCrops = [];
+      for (let ri = 0; ri < retryIndices.length; ri++) {
+        const ci = retryIndices[ri];
+        const m = candMeta[ci];
+        const boosted = paddleBoostContrast(m.padded);
+        const lines = m.isSmall
+          ? [{ imageData: boosted, relX0: 0, relY0: 0, relX1: m.cand.x1 - m.cand.x0, relY1: m.cand.y1 - m.cand.y0 }]
+          : paddleSliceLines(boosted, 4);
+        for (let li = 0; li < lines.length; li++) {
+          retryCrops.push({ candIdx: ci, ...lines[li] });
+        }
+      }
+      const retryRes = await paddleRunBatches(session, retryCrops, CONFIG.PADDLE_REC_H, CONFIG.PADDLE_BATCH_SIZE);
+      const rGrouped = new Map();
+      for (let i = 0; i < retryRes.length; i++) {
+        const ci = retryRes[i].item.candIdx;
+        if (!rGrouped.has(ci)) rGrouped.set(ci, []);
+        rGrouped.get(ci).push(retryRes[i]);
+      }
+      for (const [ci, entries] of rGrouped.entries()) {
+        const st = stitchPaddleLines(entries, CONFIG.PADDLE_MIN_CONF * 0.72);
+        if (st.count > 0) stitched[ci] = st;
+      }
+    }
+
+    const validBlocks = [];
+    const fullH = srcCtx.canvas.height;
+    for (let i = 0; i < candidates.length; i++) {
+      const m = candMeta[i];
+      const st = stitched[i];
+      if (!m || !st || !st.text) continue;
+      const cand = m.cand;
+      let rawText = st.text.replace(/[|_=\[\]{}<>\~^¢«»]+/g, ' ').replace(/\s+/g, ' ').trim();
+      if (cand.y0 > fullH * 0.90 && /^\s*(\d+\s*)?(chapter|page|ch\.?)\s*\d*\s*$/i.test(rawText)) continue;
+      if (!validateFinalBubbleText(rawText, st.avgConf * 100, 'eng')) continue;
+
+      let wx0 = Infinity, wy0 = Infinity, wx1 = -Infinity, wy1 = -Infinity;
+      const wordBoxes = [];
+      for (let bi = 0; bi < st.boxes.length; bi++) {
+        const bx = st.boxes[bi];
+        const x0 = Math.max(cand.x0, cand.x0 + bx.relX0);
+        const y0 = Math.max(cand.y0, cand.y0 + bx.relY0);
+        const x1 = Math.min(cand.x1, cand.x0 + bx.relX1);
+        const y1 = Math.min(cand.y1, cand.y0 + bx.relY1);
+        if (x1 > x0 && y1 > y0) {
+          wx0 = Math.min(wx0, x0); wy0 = Math.min(wy0, y0);
+          wx1 = Math.max(wx1, x1); wy1 = Math.max(wy1, y1);
+          wordBoxes.push({ x0, y0, x1, y1 });
+        }
+      }
+      if (!wordBoxes.length) {
+        wx0 = cand.x0; wy0 = cand.y0; wx1 = cand.x1; wy1 = cand.y1;
+        wordBoxes.push({ x0: wx0, y0: wy0, x1: wx1, y1: wy1 });
+      }
+
+      validBlocks.push({
+        x0: wx0, y0: wy0, x1: wx1, y1: wy1,
+        bubX0: cand.x0, bubY0: cand.y0, bubX1: cand.x1, bubY1: cand.y1,
+        coreX0: cand.coreX0 ?? cand.x0, coreY0: cand.coreY0 ?? cand.y0,
+        coreX1: cand.coreX1 ?? cand.x1, coreY1: cand.coreY1 ?? cand.y1,
+        rowRuns: cand.rowRuns || null,
+        isFloating: Boolean(cand.isFloating),
+        isDark: Boolean(m.norm.isDark),
+        bgColor: m.norm.bgColor,
+        wordBoxes,
+        text: rawText,
+        isJp: false
+      });
+    }
+
+    return validBlocks;
+  }
+
+  async function runJob(source, origin, msg) {
+    const id = msg.id, buffer = msg.buffer, width = msg.width, height = msg.height, mode = msg.mode, srcLang = msg.srcLang;
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    let stage = 'BUBBLE_CV';
+
+    try {
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
+      ctx.putImageData(new ImageData(new Uint8ClampedArray(buffer), width, height), 0, 0);
+
+      const lang = srcLang || 'eng';
+      let candidates;
+      let bubbleMap = null;
+
+      // Primary detector: Kiuyha/Manga-Bubble-YOLO (yolo26n.onnx, 5.8MB) + Magic-Wand contour snapping
+      try {
+        post(source, origin, { type: 'STAGE', id: id, stage: 'BUBBLE_CV', detail: 'YOLO26n: จับบอลลูนอัจฉริยะ' });
+        const yoloBoxes = await detectBubblesYolo(ctx, width, height, source, origin);
+        candidates = snapMagicWandToYoloBoxes(yoloBoxes, ctx, width, height);
+      } catch (yoloErr) {
+        // Graceful offline/runtime fallback to V7 Text-First / CV detector
+        if (lang === 'jpn') {
+          post(source, origin, { type: 'STAGE', id: id, stage: 'BUBBLE_CV', detail: 'หาช่องคำพูด (JPN fallback)' });
+          candidates = detectSpeechBubblesCV(ctx, width, height);
+        } else {
+          post(source, origin, { type: 'STAGE', id: id, stage: 'BUBBLE_CV', detail: 'Text-First fallback' });
+          bubbleMap = buildClosedBubbleMap(ctx, width, height);
+          const worker = await ensureOcr(source, origin, lang);
+          const pageWords = await detectPageWordsTesseract(ctx, width, height, bubbleMap, worker, lang);
+          const paragraphs = groupWordsIntoParagraphs(pageWords, bubbleMap, width, height);
+          candidates = snapBubbleMasksToParagraphs(paragraphs, bubbleMap, width, height);
+        }
+      }
+
+      stage = 'OCR';
+      let blocks;
+      if (lang !== 'jpn') {
+        try {
+          blocks = await recognizeBubblesPaddleEn(ctx, candidates, source, origin, id);
+        } catch (paddleErr) {
+          post(source, origin, { type: 'STAGE', id: id, stage: 'OCR', detail: 'Tesseract fallback' });
+          blocks = await recognizeBubblesFromCandidates(ctx, candidates, lang, source, origin, id, bubbleMap);
+        }
+      } else {
+        blocks = await recognizeBubblesFromCandidates(ctx, candidates, lang, source, origin, id, bubbleMap);
+      }
+      post(source, origin, { type: 'OCR_COUNT', id: id, count: blocks.length });
+
+      canvas.width = 0;
+      canvas.height = 0;
+
+      let engineUsed = 'ocr-only';
+      if (blocks.length > 0 && mode === 'FULL') {
+        stage = 'TRANSLATION';
+        engineUsed = await translateBlocksCompact(blocks, source, origin, id, msg.glossary);
+      } else {
+        await releaseOcrWorkerRam(source, origin);
+      }
+
+      post(source, origin, { type: 'RESULT', id: id, blocks: blocks, engineUsed: engineUsed });
+    } catch (err) {
+      post(source, origin, {
+        type: 'ERROR',
+        id: id,
+        stage: stage,
+        message: err instanceof Error ? (err.name + ': ' + err.message) : String(err)
+      });
+    } finally {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+  }
+
+  window.addEventListener('message', function (event) {
+    const data = event.data;
+    if (!data || !data.__mangalens) return;
+
+    if (data.type === 'PING') {
+      post(event.source, event.origin, { type: 'PONG', id: data.id });
+    } else if (data.type === 'PREWARM') {
+      if (data.mode === 'FULL') {
+        ensureBergamotModel('en-th', event.source, event.origin).catch(function () {});
+      }
+    } else if (data.type === 'TEST_TRANSLATE') {
+      jobChain = jobChain.then(async function () {
+        const t0 = performance.now();
+        try {
+          const texts = Array.isArray(data.texts) ? data.texts : [];
+          const srcLang = data.srcLang || 'eng';
+          const glossaryList = parseGlossaryInput(data.glossary);
+          let pivots = texts.slice();
+          if (srcLang === 'jpn' && texts.length > 0) {
+            const enOuts = await bergamotTranslateBatch('ja-en', texts, event.source, event.origin);
+            pivots = enOuts.map(function (s, i) { return cleanEnglishForMT(s || texts[i]); });
+          }
+          const protItems = pivots.map(function (en) {
+            const norm = srcLang === 'jpn' ? en : normalizeEnglishCase(en);
+            const idiom = rewriteMangaIdioms(norm);
+            return protectGlossaryTerms(idiom, glossaryList);
+          });
+          const thOuts = await bergamotTranslateBatch('en-th', protItems.map(function (p) { return p.text; }), event.source, event.origin);
+          const results = texts.map(function (src, i) {
+            const rawPiece = cleanThaiText(thOuts[i] || pivots[i]) || pivots[i];
+            const thai = protItems[i].tokens.length > 0
+              ? restoreGlossaryTerms(rawPiece, protItems[i].tokens)
+              : rawPiece;
+            return { src: src, pivotEn: srcLang === 'jpn' ? pivots[i] : null, thai: thai };
+          });
+          post(event.source, event.origin, {
+            type: 'TEST_TRANSLATE_RESULT',
+            id: data.id,
+            elapsedMs: Math.round(performance.now() - t0),
+            results: results
+          });
+        } catch (err) {
+          post(event.source, event.origin, {
+            type: 'TEST_TRANSLATE_RESULT',
+            id: data.id,
+            elapsedMs: Math.round(performance.now() - t0),
+            error: err instanceof Error ? (err.name + ': ' + err.message) : String(err)
+          });
+        }
+      }).catch(function () {});
+    } else if (data.type === 'PROCESS_IMAGE') {
+      jobChain = jobChain.then(function () { return runJob(event.source, event.origin, data); }).catch(function () {});
+    }
+  });
+
+  if (window.parent && window.parent !== window) {
+    window.parent.postMessage({ __mangalens: true, type: 'ENGINE_BOOTED' }, '*');
+  }
+})();
+</script>
+</body>
+</html>
