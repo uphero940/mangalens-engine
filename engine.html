@@ -1,0 +1,236 @@
+<!DOCTYPE html>
+<html lang="th">
+<head>
+  <meta charset="utf-8" />
+  <title>MangaLens Local Engine</title>
+  <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
+</head>
+<body>
+<script>
+(function () {
+  'use strict';
+
+  const CONFIG = {
+    TRANSFORMERS_CDN: 'https://cdn.jsdelivr.net/npm/@xenova/transformers@2.17.2',
+    TRANSLATION_MODEL: 'Xenova/nllb-200-distilled-600M',
+    OCR_LANGS: 'eng+jpn',
+    OCR_MIN_CONFIDENCE: 45
+  };
+
+  let ocrWorker = null;
+  let ocrPromise = null;
+  let translator = null;
+  let transPromise = null;
+
+  function post(target, origin, payload) {
+    target.postMessage(Object.assign({ __mangalens: true }, payload), origin === 'null' ? '*' : origin);
+  }
+
+  function detectSourceLang(text) {
+    const jpMatch = text.match(/[\u3040-\u30FF\u4E00-\u9FAF]/g);
+    return (jpMatch && jpMatch.length >= 1) ? 'jpn_Jpan' : 'eng_Latn';
+  }
+
+  function groupLinesIntoBlocks(lines) {
+    const blocks = [];
+    for (const line of lines) {
+      const b = line.bbox;
+      const lineH = Math.max(12, b.y1 - b.y0);
+      let merged = false;
+
+      for (const blk of blocks) {
+        const padX = Math.max(20, lineH * 1.2);
+        const padY = Math.max(16, lineH * 1.1);
+        const overlapX = b.x0 <= blk.x1 + padX && b.x1 >= blk.x0 - padX;
+        const overlapY = b.y0 <= blk.y1 + padY && b.y1 >= blk.y0 - padY;
+
+        if (overlapX && overlapY) {
+          blk.x0 = Math.min(blk.x0, b.x0);
+          blk.y0 = Math.min(blk.y0, b.y0);
+          blk.x1 = Math.max(blk.x1, b.x1);
+          blk.y1 = Math.max(blk.y1, b.y1);
+          blk.texts.push(line.text);
+          merged = true;
+          break;
+        }
+      }
+
+      if (!merged) {
+        blocks.push({ x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1, texts: [line.text] });
+      }
+    }
+
+    return blocks
+      .map((blk) => {
+        const text = blk.texts.join(' ').replace(/\s+/g, ' ').trim();
+        return {
+          x0: blk.x0,
+          y0: blk.y0,
+          x1: blk.x1,
+          y1: blk.y1,
+          text,
+          srcLang: detectSourceLang(text)
+        };
+      })
+      .filter((blk) => blk.text.length >= 2);
+  }
+
+  async function ensureOcr(source, origin) {
+    if (ocrWorker) return ocrWorker;
+    if (ocrPromise) return ocrPromise;
+
+    post(source, origin, { type: 'STATUS', engine: 'ocr', status: 'LOADING', detail: 'init Tesseract' });
+    ocrPromise = (async () => {
+      try {
+        if (!window.Tesseract || typeof window.Tesseract.createWorker !== 'function') {
+          throw new Error('Tesseract.js failed to load in engine.html');
+        }
+        const worker = await window.Tesseract.createWorker(CONFIG.OCR_LANGS, 1, {
+          logger: (m) => {
+            if (m && m.status) {
+              const pct = typeof m.progress === 'number' ? ` ${Math.round(m.progress * 100)}%` : '';
+              post(source, origin, { type: 'STATUS', engine: 'ocr', status: 'LOADING', detail: `${m.status}${pct}` });
+            }
+          }
+        });
+        ocrWorker = worker;
+        post(source, origin, { type: 'STATUS', engine: 'ocr', status: 'READY', detail: '' });
+        return worker;
+      } catch (err) {
+        ocrPromise = null;
+        post(source, origin, { type: 'STATUS', engine: 'ocr', status: 'ERROR', detail: '' });
+        throw err;
+      }
+    })();
+
+    return ocrPromise;
+  }
+
+  async function ensureTranslator(source, origin) {
+    if (translator) return translator;
+    if (transPromise) return transPromise;
+
+    post(source, origin, { type: 'STATUS', engine: 'translation', status: 'LOADING', detail: 'loading Transformers.js' });
+    transPromise = (async () => {
+      try {
+        const transformers = await import(CONFIG.TRANSFORMERS_CDN);
+        transformers.env.allowLocalModels = false;
+        transformers.env.useBrowserCache = true;
+        if (transformers.env.backends && transformers.env.backends.onnx && transformers.env.backends.onnx.wasm) {
+          transformers.env.backends.onnx.wasm.numThreads = 1;
+          transformers.env.backends.onnx.wasm.proxy = false;
+        }
+
+        const pipe = await transformers.pipeline('translation', CONFIG.TRANSLATION_MODEL, {
+          quantized: true,
+          progress_callback: (p) => {
+            if (p && p.status) {
+              const pct = typeof p.progress === 'number' ? ` ${Math.round(p.progress)}%` : '';
+              post(source, origin, { type: 'STATUS', engine: 'translation', status: 'LOADING', detail: `${p.status}${pct}` });
+            }
+          }
+        });
+
+        translator = pipe;
+        post(source, origin, { type: 'STATUS', engine: 'translation', status: 'READY', detail: '' });
+        return pipe;
+      } catch (err) {
+        transPromise = null;
+        post(source, origin, { type: 'STATUS', engine: 'translation', status: 'ERROR', detail: '' });
+        throw err;
+      }
+    })();
+
+    return transPromise;
+  }
+
+  async function handleProcess(source, origin, msg) {
+    const { id, buffer, width, height, mode } = msg;
+    const canvas = document.createElement('canvas');
+    canvas.width = width;
+    canvas.height = height;
+    let stage = 'OCR';
+
+    try {
+      const ctx = canvas.getContext('2d');
+      const imgData = new ImageData(new Uint8ClampedArray(buffer), width, height);
+      ctx.putImageData(imgData, 0, 0);
+
+      post(source, origin, { type: 'STAGE', id, stage: 'OCR', detail: 'recognizing' });
+      const worker = await ensureOcr(source, origin);
+      const res = await worker.recognize(canvas, {}, { blocks: true, text: true });
+      const data = (res && res.data) || {};
+
+      const rawLines = [];
+      if (Array.isArray(data.blocks)) {
+        for (const block of data.blocks) {
+          for (const para of block.paragraphs || []) {
+            for (const line of para.lines || []) {
+              const text = (line.text || '').trim();
+              if (text && (line.confidence ?? 100) >= CONFIG.OCR_MIN_CONFIDENCE && line.bbox) {
+                rawLines.push({ text, bbox: line.bbox });
+              }
+            }
+          }
+        }
+      } else if (Array.isArray(data.lines)) {
+        for (const line of data.lines) {
+          const text = (line.text || '').trim();
+          if (text && (line.confidence ?? 100) >= CONFIG.OCR_MIN_CONFIDENCE && line.bbox) {
+            rawLines.push({ text, bbox: line.bbox });
+          }
+        }
+      }
+
+      const blocks = groupLinesIntoBlocks(rawLines);
+      post(source, origin, { type: 'OCR_COUNT', id, count: blocks.length });
+
+      if (blocks.length > 0 && mode === 'FULL') {
+        stage = 'TRANSLATION';
+        post(source, origin, { type: 'STAGE', id, stage: 'TRANSLATION', detail: 'preparing' });
+        const pipe = await ensureTranslator(source, origin);
+
+        for (let i = 0; i < blocks.length; i++) {
+          post(source, origin, { type: 'STAGE', id, stage: 'TRANSLATION', detail: `${i + 1}/${blocks.length}` });
+          const out = await pipe(blocks[i].text, {
+            src_lang: blocks[i].srcLang,
+            tgt_lang: 'tha_Thai',
+            max_new_tokens: 128
+          });
+          const translated = Array.isArray(out) ? out[0]?.translation_text : out?.translation_text;
+          blocks[i].translated = (translated || blocks[i].text).trim();
+        }
+      }
+
+      post(source, origin, { type: 'RESULT', id, blocks });
+    } catch (err) {
+      post(source, origin, {
+        type: 'ERROR',
+        id,
+        stage,
+        message: err instanceof Error ? `${err.name}: ${err.message}` : String(err)
+      });
+    } finally {
+      canvas.width = 0;
+      canvas.height = 0;
+    }
+  }
+
+  window.addEventListener('message', (event) => {
+    const data = event.data;
+    if (!data || !data.__mangalens) return;
+
+    if (data.type === 'PING') {
+      post(event.source, event.origin, { type: 'PONG', id: data.id });
+    } else if (data.type === 'PROCESS_IMAGE') {
+      handleProcess(event.source, event.origin, data);
+    }
+  });
+
+  if (window.parent && window.parent !== window) {
+    window.parent.postMessage({ __mangalens: true, type: 'ENGINE_BOOTED' }, '*');
+  }
+})();
+</script>
+</body>
+</html>
