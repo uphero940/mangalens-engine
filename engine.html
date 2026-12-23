@@ -2,7 +2,7 @@
 <html lang="th">
 <head>
   <meta charset="utf-8" />
-  <title>MangaLens Local Engine V3.3</title>
+  <title>MangaLens Local Engine V4.0.1</title>
   <script src="https://cdn.jsdelivr.net/npm/tesseract.js@5/dist/tesseract.min.js"></script>
 </head>
 <body>
@@ -10,25 +10,28 @@
 (function () {
   'use strict';
 
+  if (navigator.storage && typeof navigator.storage.persist === 'function') {
+    navigator.storage.persist().catch(() => {});
+  }
+
   const CONFIG = {
-    TRANSFORMERS_CDN: 'https://cdn.jsdelivr.net/npm/@xenova/transformers@2.17.2',
-    MODELS: {
-      m2m: 'Xenova/m2m100_418M',               // ~470MB (Safe for 4GB RAM iPad Air 4)
-      nllb: 'Xenova/nllb-200-distilled-600M'   // ~895MB (Heavy fallback)
-    },
+    TRANSFORMERS_CDN: 'https://cdn.jsdelivr.net/npm/@huggingface/transformers@3.8.1',
+    MODEL_EN_TH: 'Xenova/opus-mt-en-mul', // ~112MB int8 (>>tha<< prefix)
+    MODEL_JA_EN: 'Xenova/opus-mt-ja-en',  // ~108MB int8 (pivot for Japanese)
     TESS_FAST_PATH: 'https://tessdata.projectnaptha.com/4.0.0_fast',
-    WORD_MIN_CONF: 58,
-    BLOCK_MIN_CONF: 62,
-    TEXT_CACHE_LIMIT: 150
+    WORD_MIN_CONF: 60,
+    BLOCK_MIN_CONF: 64,
+    TEXT_CACHE_LIMIT: 250
   };
 
+  let tfMod = null;
   let ocrWorker = null;
   let currentOcrLang = '';
   let ocrPromise = null;
 
-  let translator = null;
-  let currentModelKey = '';
-  let transPromise = null;
+  let activePipe = null;
+  let activeModelId = '';
+  let pipePromise = null;
 
   let jobChain = Promise.resolve();
   const textCache = new Map();
@@ -43,174 +46,339 @@
     return /[\u3040-\u30FF\u4E00-\u9FAF]/.test(text);
   }
 
-  function isValidMangaWord(w, imgW, imgH) {
+  // =========================================================================
+  // 1. CLASSICAL CV SPEECH BUBBLE DETECTOR (Supports Horizontal & Vertical JP)
+  // =========================================================================
+  function detectSpeechBubblesCV(ctx, width, height) {
+    const maxGrid = 540;
+    const gScale = Math.min(1, maxGrid / Math.max(width, height));
+    const gW = Math.max(32, Math.round(width * gScale));
+    const gH = Math.max(32, Math.round(height * gScale));
+
+    const gCanvas = document.createElement('canvas');
+    gCanvas.width = gW;
+    gCanvas.height = gH;
+    const gCtx = gCanvas.getContext('2d', { willReadFrequently: true });
+    gCtx.drawImage(ctx.canvas, 0, 0, gW, gH);
+    const rgba = gCtx.getImageData(0, 0, gW, gH).data;
+    gCanvas.width = 0;
+    gCanvas.height = 0;
+
+    const total = gW * gH;
+    const luma = new Uint8Array(total);
+    for (let i = 0, p = 0; p < total; i += 4, p++) {
+      luma[p] = (rgba[i] * 77 + rgba[i + 1] * 150 + rgba[i + 2] * 29) >> 8;
+    }
+
+    const whiteMask = new Uint8Array(total);
+    for (let y = 1; y < gH - 1; y++) {
+      const row = y * gW;
+      for (let x = 1; x < gW - 1; x++) {
+        const p = row + x;
+        if (luma[p] >= 224) {
+          let nb = 0;
+          if (luma[p - 1] >= 212) nb++;
+          if (luma[p + 1] >= 212) nb++;
+          if (luma[p - gW] >= 212) nb++;
+          if (luma[p + gW] >= 212) nb++;
+          if (nb >= 3) whiteMask[p] = 1;
+        }
+      }
+    }
+
+    const visited = new Uint8Array(total);
+    const queue = new Int32Array(total);
+    const candidates = [];
+    const invScale = 1 / gScale;
+
+    for (let startY = 1; startY < gH - 1; startY++) {
+      for (let startX = 1; startX < gW - 1; startX++) {
+        const startP = startY * gW + startX;
+        if (!whiteMask[startP] || visited[startP]) continue;
+
+        let head = 0;
+        let tail = 0;
+        queue[tail++] = startP;
+        visited[startP] = 1;
+
+        let minX = startX, maxX = startX, minY = startY, maxY = startY;
+
+        while (head < tail) {
+          const p = queue[head++];
+          const y = (p / gW) | 0;
+          const x = p - y * gW;
+
+          if (x < minX) minX = x;
+          if (x > maxX) maxX = x;
+          if (y < minY) minY = y;
+          if (y > maxY) maxY = y;
+
+          const nLeft = p - 1;
+          const nRight = p + 1;
+          const nUp = p - gW;
+          const nDown = p + gW;
+
+          if (x > 0 && whiteMask[nLeft] && !visited[nLeft]) { visited[nLeft] = 1; queue[tail++] = nLeft; }
+          if (x < gW - 1 && whiteMask[nRight] && !visited[nRight]) { visited[nRight] = 1; queue[tail++] = nRight; }
+          if (y > 0 && whiteMask[nUp] && !visited[nUp]) { visited[nUp] = 1; queue[tail++] = nUp; }
+          if (y < gH - 1 && whiteMask[nDown] && !visited[nDown]) { visited[nDown] = 1; queue[tail++] = nDown; }
+        }
+
+        const compArea = tail;
+        const bw = maxX - minX + 1;
+        const bh = maxY - minY + 1;
+
+        // Supports narrow vertical Japanese bubbles as well as horizontal English bubbles
+        if (bw < 13 || bh < 13 || compArea < 140) continue;
+
+        let borderTouches = 0;
+        if (minX <= 2) borderTouches++;
+        if (maxX >= gW - 3) borderTouches++;
+        if (minY <= 2) borderTouches++;
+        if (maxY >= gH - 3) borderTouches++;
+
+        if (borderTouches >= 2 || bw > gW * 0.75 || bh > gH * 0.68) continue;
+
+        const boxArea = bw * bh;
+        if (compArea / boxArea < 0.34) continue;
+        if (!hasInteriorTextStrokes(luma, gW, minX, minY, maxX, maxY)) continue;
+
+        const rowSpans = [];
+        const compSet = new Uint8Array(bw * bh);
+        for (let i = 0; i < tail; i++) {
+          const p = queue[i];
+          const y = (p / gW) | 0;
+          const x = p - y * gW;
+          compSet[(y - minY) * bw + (x - minX)] = 1;
+        }
+        for (let ry = 0; ry < bh; ry++) {
+          let left = bw, right = -1;
+          const rOff = ry * bw;
+          for (let rx = 0; rx < bw; rx++) {
+            if (compSet[rOff + rx]) {
+              if (rx < left) left = rx;
+              if (rx > right) right = rx;
+            }
+          }
+          rowSpans.push(right >= left ? [left / bw, (right + 1) / bw] :);
+        }
+
+        candidates.push({
+          x0: Math.max(0, Math.floor(minX * invScale)),
+          y0: Math.max(0, Math.floor(minY * invScale)),
+          x1: Math.min(width, Math.ceil((maxX + 1) * invScale)),
+          y1: Math.min(height, Math.ceil((maxY + 1) * invScale)),
+          rowSpans
+        });
+      }
+    }
+
+    const floating = detectFloatingWhiteBgText(luma, gW, gH, invScale, width, height, candidates);
+    for (const f of floating) candidates.push(f);
+
+    const filtered = [];
+    candidates.sort((a, b) => ((b.x1 - b.x0) * (b.y1 - b.y0)) - ((a.x1 - a.x0) * (a.y1 - a.y0)));
+    for (const c of candidates) {
+      const cArea = Math.max(1, (c.x1 - c.x0) * (c.y1 - c.y0));
+      let insideExisting = false;
+      for (const ex of filtered) {
+        const ix0 = Math.max(c.x0, ex.x0);
+        const iy0 = Math.max(c.y0, ex.y0);
+        const ix1 = Math.min(c.x1, ex.x1);
+        const iy1 = Math.min(c.y1, ex.y1);
+        if (ix1 > ix0 && iy1 > iy0) {
+          const inter = (ix1 - ix0) * (iy1 - iy0);
+          if (inter / cArea > 0.72) {
+            insideExisting = true;
+            break;
+          }
+        }
+      }
+      if (!insideExisting) filtered.push(c);
+    }
+
+    filtered.sort((a, b) => (Math.abs(a.y0 - b.y0) > 24 ? a.y0 - b.y0 : a.x0 - b.x0));
+    return filtered;
+  }
+
+  function hasInteriorTextStrokes(luma, gW, minX, minY, maxX, maxY) {
+    const bw = maxX - minX + 1;
+    const bh = maxY - minY + 1;
+    const padX = Math.max(2, Math.floor(bw * 0.08));
+    const padY = Math.max(2, Math.floor(bh * 0.08));
+    const x0 = minX + padX, x1 = maxX - padX;
+    const y0 = minY + padY, y1 = maxY - padY;
+    if (x1 <= x0 + 3 || y1 <= y0 + 3) return false;
+
+    let whitePx = 0, darkPx = 0, totalPx = 0;
+    let textRows = 0, textCols = 0;
+
+    for (let y = y0; y <= y1; y++) {
+      let rowJumps = 0;
+      let prev = luma[y * gW + x0];
+      for (let x = x0; x <= x1; x++) {
+        const v = luma[y * gW + x];
+        totalPx++;
+        if (v >= 210) whitePx++;
+        else if (v <= 130) darkPx++;
+        if (Math.abs(v - prev) >= 65) rowJumps++;
+        prev = v;
+      }
+      if (rowJumps >= 2) textRows++;
+    }
+
+    for (let x = x0; x <= x1; x++) {
+      let colJumps = 0;
+      let prev = luma[y0 * gW + x];
+      for (let y = y0 + 1; y <= y1; y++) {
+        const v = luma[y * gW + x];
+        if (Math.abs(v - prev) >= 65) colJumps++;
+        prev = v;
+      }
+      if (colJumps >= 2) textCols++;
+    }
+
+    const whiteRatio = whitePx / Math.max(1, totalPx);
+    const darkRatio = darkPx / Math.max(1, totalPx);
+
+    if (whiteRatio < 0.40) return false;
+    if (darkRatio < 0.010 || darkRatio > 0.48) return false;
+    if (textRows < 3 && textCols < 3) return false;
+    return true;
+  }
+
+  function detectFloatingWhiteBgText(luma, gW, gH, invScale, fullW, fullH, existing) {
+    const cell = 8;
+    const cW = Math.floor(gW / cell);
+    const cH = Math.floor(gH / cell);
+    if (cW < 6 || cH < 6) return [];
+
+    const textCell = new Uint8Array(cW * cH);
+    for (let cy = 1; cy < cH - 1; cy++) {
+      for (let cx = 1; cx < cW - 1; cx++) {
+        let white = 0, dark = 0, jumps = 0;
+        for (let dy = 0; dy < cell; dy++) {
+          const y = cy * cell + dy;
+          let prev = luma[y * gW + cx * cell];
+          for (let dx = 0; dx < cell; dx++) {
+            const v = luma[y * gW + cx * cell + dx];
+            if (v >= 235) white++;
+            else if (v <= 115) dark++;
+            if (Math.abs(v - prev) >= 75) jumps++;
+            prev = v;
+          }
+        }
+        const tot = cell * cell;
+        if (white >= tot * 0.35 && dark >= 2 && dark <= tot * 0.55 && jumps >= 4) {
+          textCell[cy * cW + cx] = 1;
+        }
+      }
+    }
+
+    const vis = new Uint8Array(cW * cH);
+    const q = new Int32Array(cW * cH);
+    const results = [];
+
+    for (let sy = 1; sy < cH - 1; sy++) {
+      for (let sx = 1; sx < cW - 1; sx++) {
+        const sp = sy * cW + sx;
+        if (!textCell[sp] || vis[sp]) continue;
+
+        let h = 0, t = 0;
+        q[t++] = sp;
+        vis[sp] = 1;
+        let minCx = sx, maxCx = sx, minCy = sy, maxCy = sy;
+
+        while (h < t) {
+          const cp = q[h++];
+          const cy = (cp / cW) | 0;
+          const cx = cp - cy * cW;
+          if (cx < minCx) minCx = cx;
+          if (cx > maxCx) maxCx = cx;
+          if (cy < minCy) minCy = cy;
+          if (cy > maxCy) maxCy = cy;
+
+          for (let ny = Math.max(1, cy - 1); ny <= Math.min(cH - 2, cy + 1); ny++) {
+            for (let nx = Math.max(1, cx - 1); nx <= Math.min(cW - 2, cx + 1); nx++) {
+              const np = ny * cW + nx;
+              if (textCell[np] && !vis[np]) {
+                vis[np] = 1;
+                q[t++] = np;
+              }
+            }
+          }
+        }
+
+        if (t < 2) continue;
+        const px0 = Math.max(2, minCx * cell - 6);
+        const py0 = Math.max(2, minCy * cell - 6);
+        const px1 = Math.min(gW - 3, (maxCx + 1) * cell + 6);
+        const py1 = Math.min(gH - 3, (maxCy + 1) * cell + 6);
+        if ((px1 - px0) > gW * 0.65 || (py1 - py0) > gH * 0.45) continue;
+
+        let ringWhite = 0, ringTot = 0;
+        for (let x = px0; x <= px1; x++) {
+          ringTot += 2;
+          if (luma[py0 * gW + x] >= 235) ringWhite++;
+          if (luma[py1 * gW + x] >= 235) ringWhite++;
+        }
+        for (let y = py0 + 1; y < py1; y++) {
+          ringTot += 2;
+          if (luma[y * gW + px0] >= 235) ringWhite++;
+          if (luma[y * gW + px1] >= 235) ringWhite++;
+        }
+        if (ringWhite / Math.max(1, ringTot) < 0.90) continue;
+
+        const box = {
+          x0: Math.floor(px0 * invScale),
+          y0: Math.floor(py0 * invScale),
+          x1: Math.ceil(px1 * invScale),
+          y1: Math.ceil(py1 * invScale),
+          rowSpans: null
+        };
+
+        const overlaps = existing.some((e) =>
+          Math.min(box.x1, e.x1) > Math.max(box.x0, e.x0) &&
+          Math.min(box.y1, e.y1) > Math.max(box.y0, e.y0)
+        );
+        if (!overlaps) results.push(box);
+      }
+    }
+
+    return results;
+  }
+
+  // =========================================================================
+  // 2. PER-BUBBLE CLEAN CROP OCR (PSM 6 / PSM 5 for Vertical Japanese)
+  // =========================================================================
+  function isValidWord(w, srcLangHint) {
     const text = (w.text || '').trim();
     if (!text) return false;
     const conf = w.confidence ?? 0;
     if (conf < CONFIG.WORD_MIN_CONF) return false;
 
-    const b = w.bbox;
-    if (!b) return false;
-    const bw = b.x1 - b.x0;
-    const bh = b.y1 - b.y0;
-    if (bw < 4 || bh < 6) return false;
-    if (bw > imgW * 0.62 || bh > imgH * 0.35) return false;
-    if (bw / Math.max(1, bh) > 18 || bh / Math.max(1, bw) > 14) return false;
-
     const validChars = (text.match(/[A-Za-z\u3040-\u30FF\u4E00-\u9FAF]/g) || []).length;
     const junkChars = (text.match(/[|_=\[\]{}<>\\\/~^+$#@*%¢]/g) || []).length;
-    if (validChars === 0 || junkChars > validChars) return false;
-    if (text.length === 1 && !/[AIai\u3040-\u30FF\u4E00-\u9FAF]/.test(text) && conf < 84) return false;
-
+    if (validChars === 0 || (junkChars >= validChars && validChars < 2)) return false;
+    if (srcLangHint === 'eng' && text.length === 1 && !/[AIai]/.test(text) && conf < 86) return false;
     return true;
   }
 
-  function cleanBlockText(text, srcLangHint) {
-    let t = text
-      .replace(/[|_=\[\]{}<>\\~^¢]+/g, ' ')
-      .replace(/\s+/g, ' ')
-      .trim();
-    if (srcLangHint === 'eng') {
-      t = t.replace(/[\u3000-\u30FF\u4E00-\u9FAF]/g, '').replace(/\s+/g, ' ').trim();
+  function validateFinalBubbleText(text, avgConf, srcLangHint) {
+    if (!text || avgConf < CONFIG.BLOCK_MIN_CONF) return false;
+    const jpCount = (text.match(/[\u3040-\u30FF\u4E00-\u9FAF]/g) || []).length;
+    if (srcLangHint !== 'eng' && jpCount >= 1) {
+      return jpCount >= 2 || avgConf >= 72;
     }
-    return t;
-  }
-
-  function isCleanSpeechBlock(blk, imgW, imgH) {
-    const bw = blk.x1 - blk.x0;
-    const bh = blk.y1 - blk.y0;
-    if (bw < 14 || bh < 10) return false;
-    if (bw > imgW * 0.52 || bh > imgH * 0.42) return false;
-    if (blk.avgConf < CONFIG.BLOCK_MIN_CONF) return false;
-
-    const letters = (blk.text.match(/[A-Za-z\u3040-\u30FF\u4E00-\u9FAF]/g) || []).length;
-    if (letters < 2) return false;
-    if (letters / Math.max(1, blk.text.replace(/\s/g, '').length) < 0.58) return false;
+    const letters = (text.match(/[A-Za-z]/g) || []).length;
+    const vowels = (text.match(/[AEIOUYaeiouy]/g) || []).length;
+    if (letters < 2 || vowels === 0) return false;
+    if (letters / Math.max(1, text.replace(/[\s.,!?'":-]/g, '').length) < 0.7) return false;
     return true;
-  }
-
-  function clusterWordsIntoBubbles(words, imgW, imgH, srcLangHint) {
-    if (!words.length) return [];
-
-    const sorted = words.slice().sort((a, b) => {
-      const dy = a.bbox.y0 - b.bbox.y0;
-      return Math.abs(dy) > 8 ? dy : (a.bbox.x0 - b.bbox.x0);
-    });
-
-    const lines = [];
-    for (const w of sorted) {
-      const b = w.bbox;
-      const wh = Math.max(8, b.y1 - b.y0);
-      const cy = (b.y0 + b.y1) * 0.5;
-      let placed = false;
-
-      for (const ln of lines) {
-        const lcy = (ln.y0 + ln.y1) * 0.5;
-        const lh = Math.max(8, ln.y1 - ln.y0);
-        const sameRow = Math.abs(cy - lcy) <= Math.max(wh, lh) * 0.52;
-        const gapX = Math.max(b.x0 - ln.x1, ln.x0 - b.x1);
-        const closeX = gapX <= Math.max(wh, lh) * 1.35;
-        const heightSim = Math.min(wh, lh) / Math.max(wh, lh) >= 0.48;
-        const mergedW = Math.max(ln.x1, b.x1) - Math.min(ln.x0, b.x0);
-
-        if (sameRow && closeX && heightSim && mergedW <= imgW * 0.46) {
-          ln.words.push(w);
-          ln.x0 = Math.min(ln.x0, b.x0);
-          ln.y0 = Math.min(ln.y0, b.y0);
-          ln.x1 = Math.max(ln.x1, b.x1);
-          ln.y1 = Math.max(ln.y1, b.y1);
-          placed = true;
-          break;
-        }
-      }
-
-      if (!placed) {
-        lines.push({ x0: b.x0, y0: b.y0, x1: b.x1, y1: b.y1, words: [w] });
-      }
-    }
-
-    for (const ln of lines) {
-      ln.words.sort((a, b) => a.bbox.x0 - b.bbox.x0);
-      const isJp = ln.words.some((w) => /[\u3040-\u30FF\u4E00-\u9FAF]/.test(w.text));
-      ln.text = ln.words.map((w) => w.text.trim()).join(isJp ? '' : ' ');
-    }
-
-    lines.sort((a, b) => a.y0 - b.y0);
-    const bubbles = [];
-
-    for (const ln of lines) {
-      const lh = Math.max(8, ln.y1 - ln.y0);
-      const lcx = (ln.x0 + ln.x1) * 0.5;
-      let merged = false;
-
-      for (const bub of bubbles) {
-        const avgLh = bub.lineHSum / bub.lines.length;
-        const bcx = (bub.x0 + bub.x1) * 0.5;
-        const gapY = ln.y0 - bub.y1;
-
-        const overlapX = Math.min(bub.x1, ln.x1) - Math.max(bub.x0, ln.x0);
-        const minW = Math.min(bub.x1 - bub.x0, ln.x1 - ln.x0);
-        const alignedX = overlapX > minW * 0.25 || Math.abs(lcx - bcx) <= Math.max(bub.x1 - bub.x0, ln.x1 - ln.x0) * 0.35;
-        const closeY = gapY >= -avgLh * 0.3 && gapY <= avgLh * 0.9;
-        const fontSim = Math.min(lh, avgLh) / Math.max(lh, avgLh) >= 0.55;
-
-        const newW = Math.max(bub.x1, ln.x1) - Math.min(bub.x0, ln.x0);
-        const newH = Math.max(bub.y1, ln.y1) - Math.min(bub.y0, ln.y0);
-
-        if (alignedX && closeY && fontSim && newW <= imgW * 0.46 && newH <= imgH * 0.38) {
-          bub.lines.push(ln);
-          bub.words.push(...ln.words);
-          bub.x0 = Math.min(bub.x0, ln.x0);
-          bub.y0 = Math.min(bub.y0, ln.y0);
-          bub.x1 = Math.max(bub.x1, ln.x1);
-          bub.y1 = Math.max(bub.y1, ln.y1);
-          bub.lineHSum += lh;
-          merged = true;
-          break;
-        }
-      }
-
-      if (!merged) {
-        bubbles.push({
-          x0: ln.x0,
-          y0: ln.y0,
-          x1: ln.x1,
-          y1: ln.y1,
-          lineHSum: lh,
-          lines: [ln],
-          words: [...ln.words]
-        });
-      }
-    }
-
-    return bubbles
-      .map((bub) => {
-        bub.lines.sort((a, b) => a.y0 - b.y0);
-        const isJp = bub.lines.some((l) => /[\u3040-\u30FF\u4E00-\u9FAF]/.test(l.text));
-        const joined = bub.lines.map((l) => l.text).join(isJp ? '' : ' ');
-        const text = cleanBlockText(joined, srcLangHint);
-        const avgConf = bub.words.reduce((s, w) => s + (w.confidence ?? 70), 0) / Math.max(1, bub.words.length);
-        return {
-          x0: bub.x0,
-          y0: bub.y0,
-          x1: bub.x1,
-          y1: bub.y1,
-          wordBoxes: bub.words.map((w) => ({
-            x0: w.bbox.x0,
-            y0: w.bbox.y0,
-            x1: w.bbox.x1,
-            y1: w.bbox.y1
-          })),
-          text,
-          avgConf,
-          isJp: isJapaneseText(text, srcLangHint)
-        };
-      })
-      .filter((blk) => isCleanSpeechBlock(blk, imgW, imgH));
   }
 
   async function ensureOcr(source, origin, langSpec) {
-    const targetLang = langSpec === 'eng' ? 'eng' : (langSpec === 'jpn' ? 'jpn+jpn_vert' : 'eng+jpn');
+    const targetLang = langSpec === 'eng' ? 'eng' : (langSpec === 'jpn' ? 'jpn+jpn_vert' : 'eng+jpn+jpn_vert');
     if (ocrWorker && currentOcrLang === targetLang) return ocrWorker;
 
     if (ocrPromise) {
@@ -242,7 +410,7 @@
           worker = await window.Tesseract.createWorker(targetLang, 1, { logger });
         }
 
-        await worker.setParameters({ tessedit_pageseg_mode: '11' });
+        await worker.setParameters({ tessedit_pageseg_mode: '6' });
         ocrWorker = worker;
         currentOcrLang = targetLang;
         post(source, origin, { type: 'STATUS', engine: 'ocr', status: 'READY', detail: '' });
@@ -257,89 +425,223 @@
     return ocrPromise;
   }
 
-  // Monotonic multi-file byte progress aggregator (Never jumps backwards!)
-  async function ensureTranslator(source, origin, modelKey) {
-    const key = modelKey === 'nllb' ? 'nllb' : 'm2m';
-    const modelId = CONFIG.MODELS[key];
+  async function recognizeBubblesFromCandidates(srcCtx, candidates, srcLangHint, source, origin, id) {
+    if (!candidates.length) return [];
+    const worker = await ensureOcr(source, origin, srcLangHint);
+    const validBlocks = [];
+    const border = 10;
+    const cropCanvas = document.createElement('canvas');
+    const cropCtx = cropCanvas.getContext('2d', { willReadFrequently: true });
 
-    if (translator && currentModelKey === key) return { pipe: translator, key };
-    if (transPromise) {
-      await transPromise.catch(() => {});
-      if (translator && currentModelKey === key) return { pipe: translator, key };
-    }
+    try {
+      for (let i = 0; i < candidates.length; i++) {
+        const cand = candidates[i];
+        const cw = cand.x1 - cand.x0;
+        const ch = cand.y1 - cand.y0;
+        if (cw < 14 || ch < 12) continue;
 
-    post(source, origin, { type: 'STATUS', engine: 'translation', status: 'LOADING', detail: `init ${key.toUpperCase()}` });
-    transPromise = (async () => {
-      try {
-        if (translator && typeof translator.dispose === 'function') {
-          try { await translator.dispose(); } catch (_) {}
-        }
-        translator = null;
+        post(source, origin, { type: 'STAGE', id, stage: 'OCR', detail: `อ่านบอลลูน ${i + 1}/${candidates.length}` });
 
-        const transformers = await import(CONFIG.TRANSFORMERS_CDN);
-        transformers.env.allowLocalModels = false;
-        transformers.env.useBrowserCache = true;
-        if (transformers.env.backends?.onnx?.wasm) {
-          transformers.env.backends.onnx.wasm.numThreads = 1;
-          transformers.env.backends.onnx.wasm.proxy = false;
-        }
+        cropCanvas.width = cw + border * 2;
+        cropCanvas.height = ch + border * 2;
+        cropCtx.fillStyle = '#ffffff';
+        cropCtx.fillRect(0, 0, cropCanvas.width, cropCanvas.height);
+        cropCtx.drawImage(srcCtx.canvas, cand.x0, cand.y0, cw, ch, border, border, cw, ch);
 
-        const fileMap = new Map();
-        let maxPctSeen = 0;
-
-        const pipe = await transformers.pipeline('translation', modelId, {
-          quantized: true,
-          progress_callback: (p) => {
-            if (!p) return;
-            if (p.file) {
-              const rec = fileMap.get(p.file) || { loaded: 0, total: 0 };
-              if (typeof p.loaded === 'number') rec.loaded = Math.max(rec.loaded, p.loaded);
-              if (typeof p.total === 'number' && p.total > 0) rec.total = p.total;
-              if (p.status === 'done' && rec.total > 0) rec.loaded = rec.total;
-              fileMap.set(p.file, rec);
-
-              let sumLoaded = 0;
-              let sumTotal = 0;
-              for (const v of fileMap.values()) {
-                sumLoaded += v.loaded;
-                sumTotal += v.total;
-              }
-              if (sumTotal > 0) {
-                const mbLoaded = Math.round(sumLoaded / 1048576);
-                const mbTotal = Math.round(sumTotal / 1048576);
-                const rawPct = Math.min(100, Math.round((sumLoaded / sumTotal) * 100));
-                maxPctSeen = Math.max(maxPctSeen, rawPct);
-                post(source, origin, {
-                  type: 'STATUS',
-                  engine: 'translation',
-                  status: 'LOADING',
-                  detail: `DL ${mbLoaded}/${mbTotal}MB (${maxPctSeen}%)`
-                });
-                return;
+        if (cand.rowSpans && cand.rowSpans.length > 0) {
+          const imgD = cropCtx.getImageData(border, border, cw, ch);
+          const d = imgD.data;
+          const spanLen = cand.rowSpans.length;
+          for (let y = 0; y < ch; y++) {
+            const sIdx = Math.min(spanLen - 1, Math.floor((y / ch) * spanLen));
+            const minRx = Math.floor(cand.rowSpans[sIdx][0] * cw) + 2;
+            const maxRx = Math.ceil(cand.rowSpans[sIdx] * cw) - 2;
+            const rowOff = y * cw;
+            for (let x = 0; x < cw; x++) {
+              if (x < minRx || x > maxRx) {
+                const p = (rowOff + x) * 4;
+                d[p] = 255; d[p + 1] = 255; d[p + 2] = 255; d[p + 3] = 255;
               }
             }
-            if (p.status === 'ready') {
-              post(source, origin, { type: 'STATUS', engine: 'translation', status: 'READY', detail: '' });
+          }
+          cropCtx.putImageData(imgD, border, border);
+        }
+
+        if (srcLangHint !== 'eng' && ch > cw * 1.25) {
+          await worker.setParameters({ tessedit_pageseg_mode: '5' });
+        } else {
+          await worker.setParameters({ tessedit_pageseg_mode: '6' });
+        }
+
+        const res = await worker.recognize(cropCanvas, {}, { blocks: true, text: true });
+        const data = res?.data || {};
+        const words = [];
+
+        if (Array.isArray(data.words) && data.words.length > 0) {
+          for (const w of data.words) {
+            if (isValidWord(w, srcLangHint)) words.push(w);
+          }
+        } else if (Array.isArray(data.blocks)) {
+          for (const b of data.blocks) {
+            for (const p of b.paragraphs || []) {
+              for (const l of p.lines || []) {
+                for (const w of l.words || []) {
+                  if (isValidWord(w, srcLangHint)) words.push(w);
+                }
+              }
+            }
+          }
+        }
+
+        if (!words.length) continue;
+
+        let wx0 = Infinity, wy0 = Infinity, wx1 = -Infinity, wy1 = -Infinity;
+        let confSum = 0;
+        const wordBoxes = [];
+
+        for (const w of words) {
+          const bx0 = Math.max(cand.x0, cand.x0 + w.bbox.x0 - border);
+          const by0 = Math.max(cand.y0, cand.y0 + w.bbox.y0 - border);
+          const bx1 = Math.min(cand.x1, cand.x0 + w.bbox.x1 - border);
+          const by1 = Math.min(cand.y1, cand.y0 + w.bbox.y1 - border);
+          if (bx1 <= bx0 || by1 <= by0) continue;
+          wx0 = Math.min(wx0, bx0);
+          wy0 = Math.min(wy0, by0);
+          wx1 = Math.max(wx1, bx1);
+          wy1 = Math.max(wy1, by1);
+          confSum += (w.confidence ?? 70);
+          wordBoxes.push({ x0: bx0, y0: by0, x1: bx1, y1: by1 });
+        }
+
+        if (!wordBoxes.length) continue;
+        const avgConf = confSum / words.length;
+        const isJp = words.some((w) => /[\u3040-\u30FF\u4E00-\u9FAF]/.test(w.text));
+        let rawText = words.map((w) => w.text.trim()).join(isJp ? '' : ' ')
+          .replace(/[|_=\[\]{}<>\\~^¢]+/g, ' ')
+          .replace(/\s+/g, ' ')
+          .trim();
+
+        if (srcLangHint === 'eng') {
+          rawText = rawText.replace(/[\u3000-\u30FF\u4E00-\u9FAF]/g, '').replace(/\s+/g, ' ').trim();
+        }
+
+        if (!validateFinalBubbleText(rawText, avgConf, srcLangHint)) continue;
+
+        validBlocks.push({
+          x0: wx0,
+          y0: wy0,
+          x1: wx1,
+          y1: wy1,
+          bubX0: cand.x0,
+          bubY0: cand.y0,
+          bubX1: cand.x1,
+          bubY1: cand.y1,
+          wordBoxes,
+          text: rawText,
+          isJp: isJapaneseText(rawText, srcLangHint)
+        });
+      }
+    } finally {
+      cropCanvas.width = 0;
+      cropCanvas.height = 0;
+    }
+
+    return validBlocks;
+  }
+
+  // =========================================================================
+  // 3. ULTRA-LIGHT MARIAN-MT ENGINE (~112MB int8 — EN->TH & JA->EN->TH)
+  // =========================================================================
+  async function loadTransformersLib() {
+    if (tfMod) return tfMod;
+    tfMod = await import(CONFIG.TRANSFORMERS_CDN);
+    tfMod.env.allowLocalModels = false;
+    tfMod.env.useBrowserCache = true;
+    if (tfMod.env.backends?.onnx?.wasm) {
+      tfMod.env.backends.onnx.wasm.numThreads = 1;
+      tfMod.env.backends.onnx.wasm.proxy = false;
+    }
+    return tfMod;
+  }
+
+  async function ensureModelPipe(modelId, source, origin) {
+    if (activePipe && activeModelId === modelId) return activePipe;
+    if (pipePromise) {
+      await pipePromise.catch(() => {});
+      if (activePipe && activeModelId === modelId) return activePipe;
+    }
+
+    const shortName = modelId.split('/').pop();
+    post(source, origin, { type: 'STATUS', engine: 'translation', status: 'LOADING', detail: `init ${shortName}` });
+
+    pipePromise = (async () => {
+      const attemptLoad = async () => {
+        if (activePipe && typeof activePipe.dispose === 'function') {
+          try { await activePipe.dispose(); } catch (_) {}
+        }
+        activePipe = null;
+        activeModelId = '';
+
+        const transformers = await loadTransformersLib();
+        const fileMap = new Map();
+        let maxPct = 0;
+
+        const pipe = await transformers.pipeline('translation', modelId, {
+          dtype: 'q8',
+          device: 'wasm',
+          progress_callback: (p) => {
+            if (!p || !p.file) return;
+            const rec = fileMap.get(p.file) || { loaded: 0, total: 0 };
+            if (typeof p.loaded === 'number') rec.loaded = Math.max(rec.loaded, p.loaded);
+            if (typeof p.total === 'number' && p.total > 0) rec.total = p.total;
+            if (p.status === 'done' && rec.total > 0) rec.loaded = rec.total;
+            fileMap.set(p.file, rec);
+
+            let sumLoaded = 0, sumTotal = 0;
+            for (const v of fileMap.values()) {
+              sumLoaded += v.loaded;
+              sumTotal += v.total;
+            }
+            if (sumTotal > 0) {
+              const mbLoaded = Math.round(sumLoaded / 1048576);
+              const mbTotal = Math.round(sumTotal / 1048576);
+              maxPct = Math.max(maxPct, Math.min(100, Math.round((sumLoaded / sumTotal) * 100)));
+              post(source, origin, {
+                type: 'STATUS',
+                engine: 'translation',
+                status: 'LOADING',
+                detail: `DL ${mbLoaded}/${mbTotal}MB (${maxPct}%)`
+              });
             }
           }
         });
 
-        translator = pipe;
-        currentModelKey = key;
+        activePipe = pipe;
+        activeModelId = modelId;
         post(source, origin, { type: 'STATUS', engine: 'translation', status: 'READY', detail: '' });
-        return { pipe, key };
+        return pipe;
+      };
+
+      try {
+        return await attemptLoad();
       } catch (err) {
-        transPromise = null;
+        if (String(err).toLowerCase().includes('memory') && ocrWorker) {
+          try { await ocrWorker.terminate(); } catch (_) {}
+          ocrWorker = null;
+          post(source, origin, { type: 'STATUS', engine: 'ocr', status: 'IDLE', detail: '' });
+          return await attemptLoad();
+        }
+        pipePromise = null;
         post(source, origin, { type: 'STATUS', engine: 'translation', status: 'ERROR', detail: '' });
         throw err;
       }
     })();
 
-    return transPromise;
+    return pipePromise;
   }
 
-  function normalizeEnglishCase(text, isJp) {
-    if (!isJp && text === text.toUpperCase()) {
+  function normalizeEnglishCase(text) {
+    if (text === text.toUpperCase()) {
       return text.toLowerCase().replace(/(^\s*[a-z]|[.!?]\s+[a-z]|\bi\b)/g, (c) => c.toUpperCase());
     }
     return text;
@@ -352,88 +654,71 @@
     textCache.set(key, val);
   }
 
-  // Low-RAM sequential greedy translation (prevents WASM memory spikes on 4GB iPad)
-  async function translateBlocksLowRam(pipe, modelKey, blocks, source, origin, id) {
+  async function translateBlocksCompact(blocks, source, origin, id) {
+    const jpBlocks = blocks.filter((b) => b.isJp && !textCache.has(`jp:${b.text}`));
+
+    if (jpBlocks.length > 0) {
+      const jaPipe = await ensureModelPipe(CONFIG.MODEL_JA_EN, source, origin);
+      for (let i = 0; i < jpBlocks.length; i++) {
+        post(source, origin, { type: 'STAGE', id, stage: 'TRANSLATION', detail: `JA→EN ${i + 1}/${jpBlocks.length}` });
+        const out = await jaPipe(jpBlocks[i].text, { num_beams: 1, do_sample: false, max_new_tokens: 96 });
+        const enText = (Array.isArray(out) ? out[0]?.translation_text : out?.translation_text || jpBlocks[i].text).trim();
+        jpBlocks[i]._enPivot = enText;
+      }
+    }
+
+    const thPipe = await ensureModelPipe(CONFIG.MODEL_EN_TH, source, origin);
     for (let i = 0; i < blocks.length; i++) {
       const blk = blocks[i];
-      const norm = normalizeEnglishCase(blk.text, blk.isJp);
-      const srcCode = modelKey === 'nllb'
-        ? (blk.isJp ? 'jpn_Jpan' : 'eng_Latn')
-        : (blk.isJp ? 'ja' : 'en');
-      const tgtCode = modelKey === 'nllb' ? 'tha_Thai' : 'th';
-      const cacheKey = `${modelKey}:${srcCode}:${norm}`;
-
+      const cacheKey = blk.isJp ? `jp:${blk.text}` : `en:${blk.text}`;
       if (textCache.has(cacheKey)) {
         blk.translated = textCache.get(cacheKey);
         continue;
       }
 
-      post(source, origin, {
-        type: 'STAGE',
-        id,
-        stage: 'TRANSLATION',
-        detail: `แปลช่อง ${i + 1}/${blocks.length}`
-      });
+      post(source, origin, { type: 'STAGE', id, stage: 'TRANSLATION', detail: `แปลไทย ${i + 1}/${blocks.length}` });
+      const enInput = blk.isJp ? (blk._enPivot || blk.text) : normalizeEnglishCase(blk.text);
+      const prompt = `>>tha<< ${enInput}`;
+      const maxTokens = Math.min(96, Math.max(28, Math.ceil(enInput.length * 1.8)));
 
-      const maxTokens = Math.min(88, Math.max(24, Math.ceil(norm.length * 1.6)));
-      const out = await pipe(norm, {
-        src_lang: srcCode,
-        tgt_lang: tgtCode,
+      const out = await thPipe(prompt, {
         num_beams: 1,
         do_sample: false,
         max_new_tokens: maxTokens
       });
 
-      const tr = (Array.isArray(out) ? out[0]?.translation_text : out?.translation_text || blk.text).trim();
-      blk.translated = tr;
-      setCache(cacheKey, tr);
+      let tr = (Array.isArray(out) ? out[0]?.translation_text : out?.translation_text || blk.text).trim();
+      tr = tr.replace(/^>>[a-z_]+<<\s*/i, '').trim();
+      blk.translated = tr || blk.text;
+      setCache(cacheKey, blk.translated);
+      delete blk._enPivot;
     }
   }
 
   async function runJob(source, origin, msg) {
-    const { id, buffer, width, height, mode, srcLang, modelKey } = msg;
+    const { id, buffer, width, height, mode, srcLang } = msg;
     const canvas = document.createElement('canvas');
     canvas.width = width;
     canvas.height = height;
-    let stage = 'OCR';
+    let stage = 'BUBBLE_CV';
 
     try {
-      const ctx = canvas.getContext('2d');
+      const ctx = canvas.getContext('2d', { willReadFrequently: true });
       ctx.putImageData(new ImageData(new Uint8ClampedArray(buffer), width, height), 0, 0);
 
-      post(source, origin, { type: 'STAGE', id, stage: 'OCR', detail: 'สแกนคำ' });
-      const worker = await ensureOcr(source, origin, srcLang || 'eng');
-      const res = await worker.recognize(canvas, {}, { blocks: true, text: true });
-      const data = res?.data || {};
+      post(source, origin, { type: 'STAGE', id, stage: 'BUBBLE_CV', detail: 'หาช่องคำพูด' });
+      const candidates = detectSpeechBubblesCV(ctx, width, height);
 
-      // Free pixel canvas immediately BEFORE loading/running LLM to save RAM on iPad!
+      stage = 'OCR';
+      const blocks = await recognizeBubblesFromCandidates(ctx, candidates, srcLang || 'eng', source, origin, id);
+      post(source, origin, { type: 'OCR_COUNT', id, count: blocks.length });
+
       canvas.width = 0;
       canvas.height = 0;
 
-      const rawWords = [];
-      if (Array.isArray(data.words) && data.words.length > 0) {
-        for (const w of data.words) {
-          if (isValidMangaWord(w, width, height)) rawWords.push(w);
-        }
-      } else if (Array.isArray(data.blocks)) {
-        for (const block of data.blocks) {
-          for (const para of block.paragraphs || []) {
-            for (const line of para.lines || []) {
-              for (const w of line.words || []) {
-                if (isValidMangaWord(w, width, height)) rawWords.push(w);
-              }
-            }
-          }
-        }
-      }
-
-      const blocks = clusterWordsIntoBubbles(rawWords, width, height, srcLang || 'eng');
-      post(source, origin, { type: 'OCR_COUNT', id, count: blocks.length });
-
       if (blocks.length > 0 && mode === 'FULL') {
         stage = 'TRANSLATION';
-        const { pipe, key } = await ensureTranslator(source, origin, modelKey || 'm2m');
-        await translateBlocksLowRam(pipe, key, blocks, source, origin, id);
+        await translateBlocksCompact(blocks, source, origin, id);
       }
 
       post(source, origin, { type: 'RESULT', id, blocks });
@@ -457,9 +742,8 @@
     if (data.type === 'PING') {
       post(event.source, event.origin, { type: 'PONG', id: data.id });
     } else if (data.type === 'PREWARM') {
-      ensureOcr(event.source, event.origin, data.srcLang || 'eng').catch(() => {});
       if (data.mode === 'FULL') {
-        ensureTranslator(event.source, event.origin, data.modelKey || 'm2m').catch(() => {});
+        ensureModelPipe(CONFIG.MODEL_EN_TH, event.source, event.origin).catch(() => {});
       }
     } else if (data.type === 'PROCESS_IMAGE') {
       jobChain = jobChain.then(() => runJob(event.source, event.origin, data)).catch(() => {});
